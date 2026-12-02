@@ -205,6 +205,8 @@ run the job directly and may save caches; PR builds should only restore them.
 
 ## Releasing to Gizlet Store
 
+For a game with standalone desktop downloads, put its tested `.dmg`, Windows installer `.exe`, and `.gzl` files at the artifact root and pass `desktop-installers: true` to `store-release.yml`. The workflow uploads them together before publishing the draft. The Store indexes the packages declared in `gizlet.toml`.
+
 Choose **Release to Gizlet Store** under **Actions → New workflow**. Replace
 the package step with the repository's test and build commands. Upload the
 packages as a same-run artifact with the `.gzl` files at its root. The default

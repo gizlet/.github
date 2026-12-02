@@ -7,6 +7,10 @@ on:
         description: Same-run artifact containing the release's .gzl files at its root.
         type: string
         default: gizlet-packages
+      desktop-installers:
+        description: Include standalone .dmg and Windows .exe installers from the same artifact.
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -90,12 +94,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
           RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}
+          DESKTOP_INSTALLERS: ${{ inputs.desktop-installers }}
         run: |
           shopt -s nullglob
           packages=("$RUNNER_TEMP"/gizlet-release-packages/*.gzl)
           if (( ${#packages[@]} == 0 )); then
             echo '::error::The release artifact contains no .gzl files.'
             exit 1
+          fi
+          if [[ "$DESKTOP_INSTALLERS" == true ]]; then
+            mac=("$RUNNER_TEMP"/gizlet-release-packages/*.dmg)
+            windows=("$RUNNER_TEMP"/gizlet-release-packages/*.exe)
+            if (( ${#mac[@]} == 0 || ${#windows[@]} == 0 )); then
+              echo '::error::Expected both macOS and Windows installers in the release artifact.'
+              exit 1
+            fi
+            packages+=("${mac[@]}" "${windows[@]}")
           fi
 
           tag_commit_endpoint="repos/$GH_REPO/commits/refs%2Ftags%2F$RELEASE_TAG"
