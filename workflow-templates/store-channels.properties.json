@@ -1,0 +1,8 @@
+{
+  "name": "Release to Gizlet Store (channels)",
+  "description": "Build .gzl packages for pull requests, publish a development release for every push to main, and a stable release for each v<version> tag.",
+  "iconName": "gizlet",
+  "categories": [
+    "Deployment"
+  ]
+}

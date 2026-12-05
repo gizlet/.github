@@ -69,7 +69,7 @@ jobs:
         with:
           node-version: 24
       - name: Workflow script tests
-        run: node --test .github/scripts/pr-command/test.mjs .github/scripts/codex-review/test.mjs
+        run: node --test .github/scripts/pr-command/test.mjs .github/scripts/codex-review/test.mjs .github/scripts/version/test.mjs
 
   finish:
     needs: [start, test]

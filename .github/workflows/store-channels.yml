@@ -1,0 +1,294 @@
+name: Release to Gizlet Store (channels)
+
+# Every push to main publishes a development release <version>-dev.<run number>
+# as a GitHub pre-release tagged on the pushed commit; a v<version> tag on main
+# publishes the stable release. See README.md, "Releasing to Gizlet Store".
+
+on:
+  workflow_call:
+    inputs:
+      artifact-name:
+        description: Same-run artifact containing the release's .gzl files at its root.
+        type: string
+        default: gizlet-packages
+      desktop-installers:
+        description: Include standalone .dmg and Windows .exe installers from the same artifact.
+        type: boolean
+        default: false
+    outputs:
+      version:
+        description: The released version, such as 0.2.1 or 0.2.1-dev.52; empty when nothing was released.
+        value: ${{ jobs.verify.outputs.version }}
+      tag:
+        description: The release tag, v<version>; empty when nothing was released.
+        value: ${{ jobs.verify.outputs.tag }}
+      channel:
+        description: stable or dev; empty when nothing was released.
+        value: ${{ jobs.verify.outputs.channel }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Resolve release version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      channel: ${{ steps.check.outputs.channel }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      # The version action from this workflow's own revision.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .store-channels-source
+          sparse-checkout: .github/actions/version
+          persist-credentials: false
+      - id: version
+        uses: ./.store-channels-source/.github/actions/version
+      - name: Check the release ref
+        id: check
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          CHANNEL: ${{ steps.version.outputs.channel }}
+        run: |
+          case "$GITHUB_REF" in
+            refs/heads/main)
+              # Only the newest commit on main gets a development release: a
+              # rerun of an older run would replace a newer one.
+              head=$(gh api "repos/$GH_REPO/branches/main" --jq .commit.sha)
+              if [[ "$head" != "$GITHUB_SHA" ]]; then
+                echo "::error::main is now at $head. Rerun the latest run on main instead; it publishes the newest development release."
+                exit 1
+              fi
+              ;;
+            refs/tags/v*)
+              status=$(gh api "repos/$GH_REPO/compare/main...$GITHUB_SHA" --jq .status)
+              if [[ "$status" != identical && "$status" != behind ]]; then
+                echo "::error::$GITHUB_REF_NAME is not on main. Tag a commit in main's history."
+                exit 1
+              fi
+              # Only runs on main create development releases; a development
+              # tag can only index its published Release again. This keeps
+              # tag runs clear of main's cleanup of abandoned drafts.
+              if [[ "$CHANNEL" == dev ]] &&
+                [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)" != false ]]; then
+                echo "::error::$TAG has no published Release. Development releases come from pushes to main; push v<version> for a stable release."
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::notice::Nothing to release: Store releases come from main and v* tags, not $GITHUB_REF."
+              exit 0
+              ;;
+          esac
+          {
+            echo "version=$VERSION"
+            echo "tag=$TAG"
+            echo "channel=$CHANNEL"
+          } >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Publish GitHub Release
+    needs: verify
+    if: needs.verify.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: store-channels-upload-${{ needs.verify.outputs.tag }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: ${{ runner.temp }}/gizlet-release-packages
+      - name: Publish packages
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_CHANNEL: ${{ needs.verify.outputs.channel }}
+          RELEASE_COMMIT: ${{ github.sha }}
+          DESKTOP_INSTALLERS: ${{ inputs.desktop-installers }}
+        run: |
+          shopt -s nullglob
+          packages=("$RUNNER_TEMP"/gizlet-release-packages/*.gzl)
+          if (( ${#packages[@]} == 0 )); then
+            echo '::error::The release artifact contains no .gzl files.'
+            exit 1
+          fi
+          for package in "${packages[@]}"; do
+            if [[ "${package##*/}" != *"-${RELEASE_TAG#v}-"* ]]; then
+              echo "::warning::${package##*/} does not carry version ${RELEASE_TAG#v}; build packages after the version action."
+            fi
+          done
+          if [[ "$DESKTOP_INSTALLERS" == true ]]; then
+            mac=("$RUNNER_TEMP"/gizlet-release-packages/*.dmg)
+            windows=("$RUNNER_TEMP"/gizlet-release-packages/*.exe)
+            if (( ${#mac[@]} == 0 || ${#windows[@]} == 0 )); then
+              echo '::error::Expected both macOS and Windows installers in the release artifact.'
+              exit 1
+            fi
+            packages+=("${mac[@]}" "${windows[@]}")
+          fi
+
+          dev_tag='^v.+-dev\.[0-9]+$'
+          if [[ "$RELEASE_CHANNEL" == dev && "$GITHUB_REF" == refs/heads/main ]]; then
+            # A cancelled run can leave one draft behind. Its tag only exists if
+            # something created it; a published release keeps its tag.
+            gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+              jq -r --arg pattern "$dev_tag" '.[] | select(.draft and (.tag_name | test($pattern))) | "\(.id) \(.tag_name)"' |
+              while read -r id tag; do
+                echo "Deleting draft release $tag left by an earlier run."
+                gh api --method DELETE "repos/$GH_REPO/releases/$id" --silent
+                if gh api "repos/$GH_REPO/git/ref/tags/$tag" --silent 2>/dev/null &&
+                  ! gh api "repos/$GH_REPO/releases/tags/$tag" --silent 2>/dev/null; then
+                  gh api --method DELETE "repos/$GH_REPO/git/refs/tags/$tag" --silent
+                fi
+              done
+          fi
+
+          tagged_commit() {
+            gh api "repos/$GH_REPO/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha 2>/dev/null
+          }
+          if tagged=$(tagged_commit); then
+            if [[ "$tagged" != "$RELEASE_COMMIT" ]]; then
+              echo "::error::Tag $RELEASE_TAG points to $tagged. Expected $RELEASE_COMMIT."
+              exit 1
+            fi
+          elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            echo "::error::Could not resolve tag $RELEASE_TAG."
+            exit 1
+          fi
+
+          prerelease=false
+          if [[ "$RELEASE_CHANNEL" == dev ]]; then
+            prerelease=true
+          fi
+          if release=$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease,assets 2>/dev/null); then
+            if [[ "$(jq -r .isPrerelease <<< "$release")" != "$prerelease" ]]; then
+              echo "::error::The existing GitHub Release $RELEASE_TAG has prerelease=$(jq -r .isPrerelease <<< "$release"). Expected $prerelease."
+              exit 1
+            fi
+          else
+            if [[ "$RELEASE_CHANNEL" == dev ]]; then
+              # GitHub creates the tag on the target commit when the draft is published.
+              gh release create "$RELEASE_TAG" --draft --prerelease --target "$RELEASE_COMMIT" --generate-notes
+            else
+              gh release create "$RELEASE_TAG" --draft --verify-tag --generate-notes
+            fi
+            release='{"isDraft":true}'
+          fi
+
+          if jq -e '.isDraft' <<< "$release" >/dev/null; then
+            gh release upload "$RELEASE_TAG" "${packages[@]}" --clobber
+            gh release edit "$RELEASE_TAG" --draft=false
+          else
+            for package in "${packages[@]}"; do
+              if ! jq -e --arg name "${package##*/}" \
+                '.assets | any(.name == $name and .state == "uploaded")' <<< "$release" >/dev/null; then
+                echo "::error::Published release is missing ${package##*/}."
+                exit 1
+              fi
+            done
+          fi
+
+          tagged=$(tagged_commit) || { echo "::error::Tag $RELEASE_TAG was not created."; exit 1; }
+          if [[ "$tagged" != "$RELEASE_COMMIT" ]]; then
+            echo "::error::Tag $RELEASE_TAG points to $tagged. Expected $RELEASE_COMMIT."
+            exit 1
+          fi
+
+  publish:
+    name: Index and verify on Gizlet Store
+    needs: [verify, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    concurrency:
+      group: store-channels-index-${{ needs.verify.outputs.tag }}
+    permissions:
+      id-token: write
+    steps:
+      - name: Index the release and wait for checks
+        env:
+          STORE_API: https://gizlet.io/api
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_CHANNEL: ${{ needs.verify.outputs.channel }}
+        run: |
+          oidc_token=$(curl --fail --silent --show-error --max-time 20 \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            --get --data-urlencode "audience=$STORE_API" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -er '.value')
+          echo "::add-mask::$oidc_token"
+          body=$(jq -cn --arg tag "$RELEASE_TAG" '{tag: $tag}')
+          if ! response=$(curl --fail-with-body --silent --show-error --max-time 60 \
+            -H "Authorization: Bearer $oidc_token" -H 'Content-Type: application/json' \
+            --data "$body" "$STORE_API/v1/publish"); then
+            printf 'Store publish failed: %s\n' "$response" >&2
+            exit 1
+          fi
+          status_url=$(jq -er '.status_url' <<< "$response")
+          share_url=$(jq -er '.share_url' <<< "$response")
+          printf 'Store page: %s\nRelease status: %s\n' "$share_url" "$status_url"
+
+          deadline=$((SECONDS + 600))
+          while (( SECONDS < deadline )); do
+            if response=$(curl --fail --silent --show-error --max-time 15 "$status_url"); then
+              status=$(jq -er '.status' <<< "$response")
+              case "$status" in
+                ready)
+                  jq -r '"Visibility: \(.visibility)", (.warnings[]? | "Warning: \(.)")' <<< "$response"
+                  printf 'Gizlet Store (%s): [%s](%s)\n' "$RELEASE_CHANNEL" "$RELEASE_TAG" "$share_url" >> "$GITHUB_STEP_SUMMARY"
+                  exit 0
+                  ;;
+                failed)
+                  jq -r '.error // "Store checks failed"' <<< "$response" >&2
+                  exit 1
+                  ;;
+                pending|mirroring|checking) printf 'Store status: %s\n' "$status" ;;
+                *) printf 'Unexpected Store status: %s\n' "$status" >&2; exit 1 ;;
+              esac
+            fi
+            sleep 10
+          done
+          echo '::error::Timed out waiting for Gizlet Store checks.'
+          exit 1
+
+  prune:
+    name: Remove older development releases
+    needs: [verify, publish]
+    if: needs.verify.outputs.channel == 'dev' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Delete other development releases and their tags
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -r --arg keep "$RELEASE_TAG" '.[]
+              | select((.draft | not) and (.tag_name | test("^v.+-dev\\.[0-9]+$")) and .tag_name != $keep)
+              | .tag_name' |
+            while read -r tag; do
+              echo "Deleting $tag, replaced by $RELEASE_TAG."
+              gh release delete "$tag" --cleanup-tag --yes
+            done
