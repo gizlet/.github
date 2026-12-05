@@ -83,6 +83,14 @@ jobs:
                 echo "::error::$GITHUB_REF_NAME is not on main. Tag a commit in main's history."
                 exit 1
               fi
+              # Only runs on main create development releases; a development
+              # tag can only index its published Release again. This keeps
+              # tag runs clear of main's cleanup of abandoned drafts.
+              if [[ "$CHANNEL" == dev ]] &&
+                [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)" != false ]]; then
+                echo "::error::$TAG has no published Release. Development releases come from pushes to main; push v<version> for a stable release."
+                exit 1
+              fi
               ;;
             *)
               echo "::notice::Nothing to release: Store releases come from main and v* tags, not $GITHUB_REF."

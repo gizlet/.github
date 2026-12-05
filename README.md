@@ -217,7 +217,7 @@ as `1.20.4.5`. It never has a `-` or `+` suffix; CI adds one.
 | Push to `main` | `0.2.1-dev.<run number>` | dev | A GitHub pre-release tagged `v0.2.1-dev.<run number>` on the pushed commit, indexed on the Store; then older development releases and their tags are deleted |
 | Tag `v0.2.1` pushed on `main` | `0.2.1` | stable | A GitHub Release, indexed on the Store. Fails when the tag is not `v<version>` or its commit is not in `main`'s history |
 | Rerun of the latest run on `main` | The same version | dev | Reuses the tag when it points to the same commit; retries a failed release |
-| Dispatch on an existing `v*` tag | The tag's version | The tag's | Checks the Release's files, then indexes it again |
+| Dispatch on an existing `v*` tag | The tag's version | The tag's | Checks the Release's files, then indexes it again. A development tag must already have a published Release: only `main` creates them |
 
 Every push to `main` publishes, documentation-only merges included, and adds
 no commit. Only the latest development release is kept; stable releases are
