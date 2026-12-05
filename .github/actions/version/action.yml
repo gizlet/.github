@@ -1,0 +1,24 @@
+name: Gizlet release version
+description: >-
+  Resolve this run's Gizlet Store version from gizlet.toml. On a v<version> tag
+  it is the stable version; on every other run it is <version>-dev.<run number>,
+  written into the runner's copy of gizlet.toml so packages carry it.
+author: gizlet
+
+outputs:
+  version:
+    description: The version this run builds and releases, such as 0.2.1 or 0.2.1-dev.52.
+    value: ${{ steps.resolve.outputs.version }}
+  tag:
+    description: The release tag, v<version>.
+    value: ${{ steps.resolve.outputs.tag }}
+  channel:
+    description: stable for a v<version> tag, dev otherwise.
+    value: ${{ steps.resolve.outputs.channel }}
+
+runs:
+  using: composite
+  steps:
+    - id: resolve
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/version.sh"

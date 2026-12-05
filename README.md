@@ -11,7 +11,9 @@ slash-command gating for CI that runs pull-request code).
 | `.github/workflows/pr-triage.yml` | Reusable PR triage: when a PR is opened or updated, gizlet-bot comments `/ci` and `/codex-review`, which starts CI and review. |
 | `.github/workflows/pr-check-start.yml` | Reusable: authorizes a command comment (or a writer's dispatch) and starts a check on the PR head. |
 | `.github/workflows/pr-check-finish.yml` | Reusable: completes that check from the CI job result. |
-| `.github/workflows/store-release.yml` | Reusable release publishing and Gizlet Store indexing for `.gzl` packages. |
+| `.github/workflows/store-channels.yml` | Reusable Gizlet Store publishing: a development release for every push to `main`, a stable release for each `v<version>` tag. |
+| `.github/actions/version/` | Composite action that resolves a run's release version from `gizlet.toml`, for package jobs. |
+| `.github/workflows/store-release.yml` | Older reusable Store publishing, for a changed `version` on `main`. |
 | `.github/workflows/triage.yml`, `pr-review.yml`, `test.yml` | This repository's own callers. |
 | `.github/scripts/` | Implementation and unit tests. |
 | `assets/gizlet-bot.png` | gizlet-bot's avatar. |
@@ -205,38 +207,92 @@ run the job directly and may save caches; PR builds should only restore them.
 
 ## Releasing to Gizlet Store
 
-For a game with standalone desktop downloads, put its tested `.dmg`, Windows installer `.exe`, and `.gzl` files at the artifact root and pass `desktop-installers: true` to `store-release.yml`. The workflow uploads them together before publishing the draft. The Store indexes the packages declared in `gizlet.toml`.
+`version` in `gizlet.toml` is the plain version the developer maintains, such
+as `0.2.0`, or an upstream version plus a packaging revision for a port, such
+as `1.20.4.5`. It never has a `-` or `+` suffix; CI adds one.
 
-Choose **Release to Gizlet Store** under **Actions → New workflow**. Replace
-the package step with the repository's test and build commands. Upload the
-packages as a same-run artifact with the `.gzl` files at its root. The default
-artifact name is `gizlet-packages`. The
+| Run | Version | Store channel | Publishes |
+| --- | --- | --- | --- |
+| Pull request | `0.2.1-dev.<run number>` | — | Nothing: tests and packages only |
+| Push to `main` | `0.2.1-dev.<run number>` | dev | A GitHub pre-release tagged `v0.2.1-dev.<run number>` on the pushed commit, indexed on the Store; then older development releases and their tags are deleted |
+| Tag `v0.2.1` pushed on `main` | `0.2.1` | stable | A GitHub Release, indexed on the Store. Fails when the tag is not `v<version>` or its commit is not in `main`'s history |
+| Rerun of the latest run on `main` | The same version | dev | Reuses the tag when it points to the same commit; retries a failed release |
+| Dispatch on an existing `v*` tag | The tag's version | The tag's | Checks the Release's files, then indexes it again |
+
+Every push to `main` publishes, documentation-only merges included, and adds
+no commit. Only the latest development release is kept; stable releases are
+never deleted. To release a stable version, tag a commit on `main`, then open a
+pull request that raises `version`:
+
+```bash
+git tag v0.2.1 COMMIT && git push origin v0.2.1
+```
+
+Until `version` is raised, `main` keeps publishing `0.2.1-dev.N`. That sorts
+below `0.2.1` in semver, so devices do not offer it as an update.
+
+### Adding it to a repository
+
+Choose **Release to Gizlet Store (channels)** under **Actions → New
+workflow**. Replace the package step with the repository's test and build
+commands. Upload the packages as a same-run artifact with the `.gzl` files at
+its root. The default artifact name is `gizlet-packages`. The
 [package format](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md)
 defines the release asset names and the package contents.
 
-Change `version` in `gizlet.toml` and merge to `main`. After CI passes, the
-workflow compares the version before and after the push. An unchanged version
-skips publishing. For a new version it creates `v<version>` at the built commit.
-You can also push a matching tag or select it when dispatching the workflow.
+- Every job that builds packages, on any platform, runs
+  `gizlet/.github/.github/actions/version@latest` right after checkout. It
+  reads `version`, fails on a suffix, and outside a `v<version>` tag writes
+  `<version>-dev.<run number>` into the runner's copy of `gizlet.toml`, never
+  committed, so `manifest.json` and the package names carry the full version.
+  Steps that need the version read the action's `version`, `tag` and `channel`
+  outputs instead of `gizlet.toml`.
+- The template's `concurrency` (`store-ci-${{ github.ref }}`,
+  `cancel-in-progress: true`) makes a newer push to the same branch or pull
+  request cancel the whole older run, including a release in progress. A
+  cancelled run leaves at most one draft Release, which the next run on `main`
+  deletes before it publishes. Tag runs have their own ref and are not
+  cancelled by `main`.
+- Do not set `paths` or `paths-ignore` on the `push` trigger.
+- For a game with standalone desktop downloads, put its tested `.dmg`, Windows
+  installer `.exe`, and `.gzl` files at the artifact root and pass
+  `desktop-installers: true`. Both channels' Releases carry them.
+- Grant the `release` job `contents: write` and `id-token: write`. Private
+  repositories also need the
+  [gizlet-bot GitHub App](https://github.com/apps/gizlet-bot) installed so the
+  Store can read the release. Indexed private releases are distributed through
+  the Store.
 
-The reusable workflow uploads the packages to a GitHub Release, publishes it,
-then submits the tag to `POST https://gizlet.io/api/v1/publish` using GitHub
-Actions OIDC and waits for the Store checks. A `ready` release is installable by
-link. Store warnings, including a missing icon, can leave it unlisted. For a published
-release with the expected assets, rerunning the original workflow can retry
-Store indexing. A rerun reuses the tag if it points to the built commit. If the
-tag points elsewhere, the workflow fails.
+`store-channels.yml` runs four jobs on GitHub-hosted runners with `gh`, `curl`,
+and `jq`:
 
-Grant the caller job `contents: write` and `id-token: write`. The reusable
-workflow uses GitHub-hosted runners with `gh`, `curl`, and `jq`. Private
-repositories also need the [gizlet-bot GitHub App](https://github.com/apps/gizlet-bot)
-installed so the Store can read the release. Indexed private releases are
-distributed through the Store.
+| Job | Does |
+| --- | --- |
+| `verify` | Resolves the version, tag and channel with the version action. On `main` it requires the run's commit to still be `main`'s head, so an older run cannot replace a newer development release; on a tag it requires the commit to be in `main`'s history. Other refs release nothing. |
+| `release` | On `main`, first deletes development drafts left by cancelled runs. A published Release only has its files checked (a rerun). Otherwise it creates a draft (a development one with `--prerelease --target <commit>`), uploads every file and publishes it; GitHub then creates the development tag on that commit. An existing tag must point to the same commit. |
+| `publish` | Submits the tag to `POST https://gizlet.io/api/v1/publish` with GitHub Actions OIDC and waits for the Store checks to reach `ready`. |
+| `prune` | After a development release from `main` is `ready`, deletes every other `v*-dev.*` Release with `gh release delete TAG --cleanup-tag --yes`. |
+
+The Store puts a version with a pre-release suffix in the dev channel and the
+rest in stable. A `ready` release is installable by link; add `?channel=dev` to
+the install API for development releases. Store warnings, including a missing
+icon, can leave a gizlet unlisted. The workflow's `version`, `tag` and
+`channel` outputs let a later job, such as one uploading source archives,
+attach files to the published Release.
+
+### store-release.yml
+
+Repositories that have not moved to channels, and outside developers, keep
+calling `store-release.yml` from the **Release to Gizlet Store** template. It
+publishes only when a push to `main` changes `version`, creating `v<version>`
+at the built commit; an unchanged version skips publishing. A matching tag, or
+dispatching the workflow on it, retries a release. It takes the same inputs and
+permissions as `store-channels.yml`.
 
 ## Development
 
 ```bash
-node --test .github/scripts/pr-command/test.mjs .github/scripts/codex-review/test.mjs
+node --test .github/scripts/pr-command/test.mjs .github/scripts/codex-review/test.mjs .github/scripts/version/test.mjs
 ```
 
 After merging a change to `main`, move the tag:
