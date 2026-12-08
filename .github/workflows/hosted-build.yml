@@ -1,0 +1,103 @@
+name: Upload a hosted gizlet build
+
+# For a GitHub repository bound to a hosted gizlet (gizlet.io/<owner>/<slug>):
+# every push to the default branch uploads the run's .gzl packages and store
+# files to gizlet.io as the gizlet's next development build. Gizlet numbers the
+# build; no GitHub Release is created. See README.md, "Uploading to a hosted
+# gizlet", and gizlet/gizlet's docs/hosted-publish.md.
+
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        description: Same-run artifact containing the build's .gzl files at its root.
+        type: string
+        default: gizlet-packages
+      site:
+        description: Gizlet site to upload to.
+        type: string
+        default: https://gizlet.io
+      timeout-minutes:
+        description: Minutes to wait for the Store's checks after submitting the build.
+        type: number
+        default: 10
+    outputs:
+      build:
+        description: The build number Gizlet gave the upload.
+        value: ${{ jobs.upload.outputs.build }}
+      tag:
+        description: The build's tag, such as v0.2.0-dev.9.
+        value: ${{ jobs.upload.outputs.tag }}
+      version:
+        description: The build's version, such as 0.2.0-dev.9.
+        value: ${{ jobs.upload.outputs.version }}
+      share-url:
+        description: The hosted gizlet's page.
+        value: ${{ jobs.upload.outputs.share-url }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  upload:
+    name: Upload to Gizlet
+    runs-on: ubuntu-24.04
+    # Uploading and the wait are bounded inside the script; this only stops a stuck runner.
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      build: ${{ steps.upload.outputs.build }}
+      tag: ${{ steps.upload.outputs.tag }}
+      version: ${{ steps.upload.outputs.version }}
+      share-url: ${{ steps.upload.outputs.share_url }}
+    steps:
+      - name: Check the event
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != push || -z "$DEFAULT_BRANCH" || "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::Hosted builds upload only from a push to the default branch${DEFAULT_BRANCH:+ ($DEFAULT_BRANCH)}, not a $GITHUB_EVENT_NAME on $GITHUB_REF. Call hosted-build.yml only for pushes to it."
+            exit 1
+          fi
+          # Gizlet numbers builds in the order they are opened: a rerun of an
+          # older run would make an older commit the newest development build.
+          head=$(gh api "repos/$GH_REPO/branches/$DEFAULT_BRANCH" --jq .commit.sha)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "::error::$DEFAULT_BRANCH is now at $head. Rerun the latest run on $DEFAULT_BRANCH instead; it uploads the newest build."
+            exit 1
+          fi
+      # gizlet.toml and the store files it names.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      # The upload script from this workflow's own revision.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .hosted-build-source
+          sparse-checkout: .github/scripts/hosted-build
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ inputs.artifact }}
+          path: ${{ runner.temp }}/hosted-build-packages
+      - name: Upload, submit and wait for the Store's checks
+        id: upload
+        env:
+          SITE: ${{ inputs.site }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        run: |
+          python3 -I .hosted-build-source/.github/scripts/hosted-build/upload.py \
+            --project "$GITHUB_WORKSPACE" \
+            --packages "$RUNNER_TEMP/hosted-build-packages" \
+            --site "$SITE" \
+            --timeout-minutes "$TIMEOUT_MINUTES"

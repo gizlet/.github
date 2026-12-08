@@ -14,6 +14,7 @@ slash-command gating for CI that runs pull-request code).
 | `.github/workflows/store-channels.yml` | Reusable Gizlet Store publishing: a development release for every push to `main`, a stable release for each `v<version>` tag. |
 | `.github/actions/version/` | Composite action that resolves a run's release version from `gizlet.toml`, for package jobs. |
 | `.github/workflows/store-release.yml` | Older reusable Store publishing, for a changed `version` on `main`. |
+| `.github/workflows/hosted-build.yml` | Reusable upload for a repository bound to a hosted gizlet (`gizlet.io/<owner>/<slug>`): every push to the default branch uploads a development build to gizlet.io. |
 | `.github/workflows/triage.yml`, `pr-review.yml`, `test.yml` | This repository's own callers. |
 | `.github/scripts/` | Implementation and unit tests. |
 | `assets/gizlet-bot.png` | gizlet-bot's avatar. |
@@ -288,6 +289,46 @@ publishes only when a push to `main` changes `version`, creating `v<version>`
 at the built commit; an unchanged version skips publishing. A matching tag, or
 dispatching the workflow on it, retries a release. It takes the same inputs and
 permissions as `store-channels.yml`.
+
+## Uploading to a hosted gizlet
+
+A hosted gizlet (`gizlet.io/<owner>/<slug>`) is published by uploading
+packages to gizlet.io rather than through GitHub Releases; Gizlet keeps its
+version numbers. Once its owner binds a GitHub repository to it in the
+publish console at gizlet.io/publish, that repository's Actions can upload
+development builds. The
+[hosted publish API](https://github.com/gizlet/gizlet/blob/main/docs/hosted-publish.md)
+describes keys, builds and the endpoints.
+
+Choose **Upload to Gizlet (hosted gizlet)** under **Actions → New workflow**,
+replace the package step with the repository's test and build commands, and
+add the gizlet's key to `gizlet.toml`:
+
+```toml
+hosted = "gizlet.io/idy/rocket-snail"
+```
+
+`hosted-build.yml` runs one job on GitHub-hosted `ubuntu-24.04` with
+`contents: read` and `id-token: write`. It fails unless the run is a push to
+the default branch and the commit is still its head, then sends
+`gizlet.toml` to `POST /api/v1/hosted/inspect`, hashes the store files that
+answer lists and every `.gzl` in the artifact, opens a build with GitHub
+Actions OIDC (audience `https://gizlet.io/api`), uploads only the blobs
+gizlet.io does not have yet, submits the build and waits for the Store's
+checks. The step summary shows the build's tag (`v<next>-dev.<build>`), its
+share link and any error. Only development builds come from Actions:
+publishing a stable release and raising the version stay in the publish
+console.
+
+| Input | Default | Purpose |
+| --- | --- | --- |
+| `artifact` | `gizlet-packages` | Same-run artifact with the `.gzl` files at its root, one per `[[packages]]` entry |
+| `site` | `https://gizlet.io` | Site to upload to |
+| `timeout-minutes` | `10` | Minutes to wait for the checks after submitting |
+
+Its outputs are `build`, `tag`, `version` and `share-url`. Package version
+numbers do not matter: gizlet.io rewrites them, so the version action is not
+needed.
 
 ## Development
 
