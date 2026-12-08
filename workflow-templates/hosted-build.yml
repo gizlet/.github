@@ -1,0 +1,47 @@
+name: Upload to Gizlet (hosted)
+
+# For a repository bound to a hosted gizlet (gizlet.io/<owner>/<slug>), named by
+# the hosted key in gizlet.toml. Pull requests build and test. Every push to
+# main uploads the packages as the gizlet's next development build; Gizlet
+# numbers it. Publish a stable release from the publish console at
+# gizlet.io/publish. A newer push cancels the older run on the same ref.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: hosted-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Test and build packages
+        run: |
+          echo '::error::Replace this step with the tests and .gzl build for your repository.'
+          exit 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gizlet-packages
+          path: dist/*.gzl
+          if-no-files-found: error
+          overwrite: true
+
+  upload:
+    needs: package
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+      id-token: write
+    uses: gizlet/.github/.github/workflows/hosted-build.yml@latest

@@ -1,0 +1,8 @@
+{
+  "name": "Upload to Gizlet (hosted gizlet)",
+  "description": "Build .gzl packages for pull requests, and upload a development build of the bound hosted gizlet to gizlet.io for every push to main.",
+  "iconName": "gizlet",
+  "categories": [
+    "Deployment"
+  ]
+}
