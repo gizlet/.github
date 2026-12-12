@@ -311,14 +311,15 @@ hosted = "gizlet.io/idy/rocket-snail"
 `hosted-build.yml` runs one job on GitHub-hosted `ubuntu-24.04` with
 `contents: read` and `id-token: write`. It fails unless the run is a push to
 the default branch and the commit is still its head, then sends
-`gizlet.toml` to `POST /api/v1/hosted/inspect`, hashes the store files that
-answer lists and every `.gzl` in the artifact, opens a build with GitHub
-Actions OIDC (audience `https://gizlet.io/api`), uploads only the blobs
-gizlet.io does not have yet, submits the build and waits for the Store's
-checks. The step summary shows the build's tag (`v<next>-dev.<build>`), its
-share link and any error. Only development builds come from Actions:
-publishing a stable release and raising the version stay in the publish
-console.
+`gizlet.toml` to `POST /api/v1/hosted/inspect`, hashes the store art files,
+opens a build with GitHub Actions OIDC (audience `https://gizlet.io/api`) to
+obtain build `#N` and a per-build `upload_token`, stamps `<version>-dev.N` into
+each `.gzl`'s `manifest.json` and `CHECKSUMS` locally (zero-copy over unchanged
+ZIP entries), registers the final package digests, uploads only missing blobs
+concurrently in 16 MiB parts, submits the build, and waits for the Store's
+read-only checks. The step summary shows the build's tag (`v<version>-dev.<build>`),
+its share link and any error. Only development builds come from Actions:
+switching the stable pointer stays in the publish console or `gizlet-publish.py`.
 
 | Input | Default | Purpose |
 | --- | --- | --- |
@@ -327,13 +328,14 @@ console.
 | `timeout-minutes` | `10` | Minutes to wait for the checks after submitting |
 
 Its outputs are `build`, `tag`, `version` and `share-url`. Package version
-numbers do not matter: gizlet.io rewrites them, so the version action is not
-needed.
+numbers do not matter: `upload.py` patches the assigned `<version>-dev.<build>`
+into each `.gzl` before uploading, so the version action is not needed.
 
 ## Development
 
 ```bash
 node --test .github/scripts/pr-command/test.mjs .github/scripts/codex-review/test.mjs .github/scripts/version/test.mjs
+python3 -m unittest discover -s .github/scripts/hosted-build -p 'test_*.py'
 ```
 
 After merging a change to `main`, move the tag:
