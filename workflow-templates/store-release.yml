@@ -20,12 +20,14 @@ jobs:
           persist-credentials: false
       - name: Test and build packages
         run: |
-          echo '::error::Replace this step with the tests and .gzl build for your repository.'
+          echo '::error::Replace this step with the tests and .gzl (and any .gzla shared asset pack) build for your repository.'
           exit 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: gizlet-packages
-          path: dist/*.gzl
+          path: |
+            dist/*.gzl
+            dist/*.gzla
           if-no-files-found: error
           overwrite: true
 

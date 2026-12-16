@@ -1,18 +1,23 @@
 name: Upload a hosted gizlet build
 
 # For a GitHub repository bound to a hosted gizlet (gizlet.io/<owner>/<slug>):
-# every push to the default branch uploads the run's .gzl packages and store
-# files to gizlet.io as the gizlet's next development build. Gizlet numbers the
-# build; no GitHub Release is created. See README.md, "Uploading to a hosted
-# gizlet", and gizlet/gizlet's docs/hosted-publish.md.
+# every push to the default branch uploads the run's .gzl packages, any .gzla
+# shared asset packs, and store files to gizlet.io as the gizlet's next
+# development build. Gizlet numbers the build; no GitHub Release is created. See
+# README.md, "Uploading to a hosted gizlet", and gizlet/gizlet's
+# docs/hosted-publish.md.
 
 on:
   workflow_call:
     inputs:
       artifact:
-        description: Same-run artifact containing the build's .gzl files at its root.
+        description: Same-run artifact containing the build's .gzl (and any .gzla shared asset pack) files at its root.
         type: string
         default: gizlet-packages
+      reuse-assets:
+        description: Reuse declared [[assets]] (.gzla) packs absent from the artifact from the latest ready release.
+        type: boolean
+        default: false
       site:
         description: Gizlet site to upload to.
         type: string
@@ -95,9 +100,15 @@ jobs:
         env:
           SITE: ${{ inputs.site }}
           TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+          REUSE_ASSETS: ${{ inputs.reuse-assets }}
         run: |
-          python3 -I .hosted-build-source/.github/scripts/hosted-build/upload.py \
-            --project "$GITHUB_WORKSPACE" \
-            --packages "$RUNNER_TEMP/hosted-build-packages" \
-            --site "$SITE" \
+          args=(
+            --project "$GITHUB_WORKSPACE"
+            --packages "$RUNNER_TEMP/hosted-build-packages"
+            --site "$SITE"
             --timeout-minutes "$TIMEOUT_MINUTES"
+          )
+          if [[ "$REUSE_ASSETS" == true ]]; then
+            args+=(--reuse-assets)
+          fi
+          python3 -I .hosted-build-source/.github/scripts/hosted-build/upload.py "${args[@]}"

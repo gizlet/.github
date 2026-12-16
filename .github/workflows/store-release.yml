@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       artifact-name:
-        description: Same-run artifact containing the release's .gzl files at its root.
+        description: Same-run artifact containing the release's .gzl (and any .gzla shared asset pack) files at its root.
         type: string
         default: gizlet-packages
       desktop-installers:
@@ -84,6 +84,22 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Only gizlet.toml from the release commit, to validate [[assets]] and Schema 4 manifests.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          path: .release-project
+          sparse-checkout: /gizlet.toml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      # The validation script from this workflow's own revision.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .store-release-source
+          sparse-checkout: .github/scripts/store-release
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: ${{ inputs.artifact-name }}
@@ -102,6 +118,11 @@ jobs:
             echo '::error::The release artifact contains no .gzl files.'
             exit 1
           fi
+          assets=("$RUNNER_TEMP"/gizlet-release-packages/*.gzla)
+          python3 -I .store-release-source/.github/scripts/store-release/validate_assets.py \
+            --packages "$RUNNER_TEMP/gizlet-release-packages" \
+            --toml .release-project/gizlet.toml
+          release_files=("${packages[@]}" "${assets[@]}")
           if [[ "$DESKTOP_INSTALLERS" == true ]]; then
             mac=("$RUNNER_TEMP"/gizlet-release-packages/*.dmg)
             windows=("$RUNNER_TEMP"/gizlet-release-packages/*.exe)
@@ -109,7 +130,7 @@ jobs:
               echo '::error::Expected both macOS and Windows installers in the release artifact.'
               exit 1
             fi
-            packages+=("${mac[@]}" "${windows[@]}")
+            release_files+=("${mac[@]}" "${windows[@]}")
           fi
 
           tag_commit_endpoint="repos/$GH_REPO/commits/refs%2Ftags%2F$RELEASE_TAG"
@@ -136,13 +157,13 @@ jobs:
             exit 1
           fi
           if jq -e '.isDraft' <<< "$release" >/dev/null; then
-            gh release upload "$RELEASE_TAG" "${packages[@]}" --clobber
+            gh release upload "$RELEASE_TAG" "${release_files[@]}" --clobber
             gh release edit "$RELEASE_TAG" --draft=false
           else
-            for package in "${packages[@]}"; do
-              if ! jq -e --arg name "${package##*/}" \
+            for file in "${release_files[@]}"; do
+              if ! jq -e --arg name "${file##*/}" \
                 '.assets | any(.name == $name and .state == "uploaded")' <<< "$release" >/dev/null; then
-                echo "::error::Published release is missing ${package##*/}."
+                echo "::error::Published release is missing ${file##*/}."
                 exit 1
               fi
             done

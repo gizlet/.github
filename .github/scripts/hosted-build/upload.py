@@ -2,14 +2,15 @@
 """Upload a development build of a hosted gizlet from GitHub Actions.
 
 Follows gizlet/gizlet's docs/hosted-publish.md: it inspects gizlet.toml, opens a
-build (Step 1) with store art metadata using GitHub Actions OIDC, locally patches
-the assigned `<version>-dev.<build>` into each `.gzl`'s `manifest.json` and
+build (Step 1) with store art and optional `.gzla` shared asset pack metadata
+using GitHub Actions OIDC, locally patches the assigned `<version>-dev.<build>`
+(and Schema 4 `assets` when declared) into each `.gzl`'s `manifest.json` and
 `CHECKSUMS` without unpacking large payloads, registers the patched packages
 (Step 2), uploads only missing blobs concurrently in 16 MiB parts using the
 per-build `upload_token` (Step 3), submits the build (Step 4), and waits for the
 Store's read-only checks. Standard library only.
 
-    upload.py --packages DIR [--project DIR] [--site URL] [--timeout-minutes N]
+    upload.py --packages DIR [--project DIR] [--site URL] [--timeout-minutes N] [--reuse-assets]
 
 It authenticates Step 1 with a GitHub Actions OIDC token
 (ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN, present when
@@ -32,6 +33,7 @@ import struct
 import sys
 import time
 import tomllib
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -56,6 +58,7 @@ EOCD_SIG = 0x06054B50
 CENTRAL_SIG = 0x02014B50
 LOCAL_SIG = 0x04034B50
 MAX_META_BYTES = 4 * 1024 * 1024
+MAX_ASSET_JSON_BYTES = 64 * 1024
 MAX_ZIP_ENTRIES = 20_000
 MAX_CD_BYTES = 8 * 1024 * 1024
 
@@ -64,6 +67,10 @@ OWNER = r"[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}"
 SLUG = r"[a-z0-9._-]{1,100}"
 HOSTED_KEY = re.compile(rf"gizlet\.io/({OWNER})/({SLUG})")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+ASSET_PACK_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+ASSET_JSON_ALLOWED_KEYS = frozenset({"schema", "id", "name", "mount"})
+ASSET_JSON_FORBIDDEN_KEYS = frozenset({"version", "target", "tier"})
+MANIFEST_ASSET_KEYS = frozenset({"name", "mount", "size", "sha256"})
 CHECKSUM_MANIFEST_LINE = re.compile(r"^([0-9a-fA-F]{64})( [ *])manifest\.json(\r?)$")
 
 sleep = time.sleep
@@ -184,8 +191,35 @@ def _build_stored_entry(name: str, data: bytes, template: dict) -> tuple[bytes, 
     return local, central
 
 
+def _is_exact_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _landing_name(name: str) -> str:
+    trimmed = name[:-1] if name.endswith("/") else name
+    return unicodedata.normalize("NFC", trimmed).lower()
+
+
+def _manifest_assets_match(got: object, expected: list[dict]) -> bool:
+    if not isinstance(got, list) or len(got) != len(expected):
+        return False
+    for item, exp in zip(got, expected):
+        if not isinstance(item, dict) or not set(item.keys()).issubset(MANIFEST_ASSET_KEYS):
+            return False
+        got_mount = "" if "mount" not in item else item["mount"]
+        if (
+            item.get("name") != exp["name"]
+            or got_mount != exp["mount"]
+            or not _is_exact_int(item.get("size"))
+            or item.get("size") != exp["size"]
+            or item.get("sha256") != exp["sha256"]
+        ):
+            return False
+    return True
+
+
 class PatchedZip:
-    """Zero-copy virtual `.gzl` archive with `manifest.json`'s `version` and `CHECKSUMS` updated."""
+    """Zero-copy virtual `.gzl` archive with `manifest.json` (`version`, and optional Schema 4 `assets`) and `CHECKSUMS` updated."""
 
     def __init__(
         self,
@@ -197,6 +231,7 @@ class PatchedZip:
         patched: bool,
         segments: list[tuple[str, int, int]],
         tail: bytes,
+        assets_patched: bool = False,
     ):
         self.path = path
         self.name = name
@@ -204,11 +239,19 @@ class PatchedZip:
         self.sha256 = sha256
         self.manifest = manifest
         self.patched = patched
+        self.assets_patched = assets_patched
         self._segments = segments
         self._tail = tail
 
     @classmethod
-    def open(cls, path: Path, target_version: str) -> PatchedZip:
+    def open(
+        cls,
+        path: Path,
+        target_version: str,
+        *,
+        expected_assets: list[dict] | None = None,
+        expected_kind: str | None = None,
+    ) -> PatchedZip:
         name = path.name
         with path.open("rb") as f:
             file_size = os.fstat(f.fileno()).st_size
@@ -332,13 +375,46 @@ class PatchedZip:
             except (UnicodeDecodeError, ValueError):
                 raise Failure(f"{name}: has a manifest.json that is not a JSON object") from None
 
-            if manifest.get("version") == target_version:
+            normalized_assets: list[dict] | None = None
+            if expected_assets:
+                normalized_assets = [
+                    {
+                        "name": str(a["name"]),
+                        "mount": str(a.get("mount", "")),
+                        "size": int(a["size"]),
+                        "sha256": str(a["sha256"]).lower(),
+                    }
+                    for a in expected_assets
+                ]
+                manifest_kind = manifest.get("kind")
+                if manifest_kind is not None:
+                    if manifest_kind not in ("app", "service"):
+                        raise Failure(f"{name}: manifest.json schema 4 forbids kind {manifest_kind!r}")
+                    if expected_kind is not None and manifest_kind != expected_kind:
+                        raise Failure(f"{name}: manifest.json has kind {manifest_kind!r}, gizlet.toml says {expected_kind!r}")
+                elif expected_kind is not None and expected_kind not in ("app", "service"):
+                    raise Failure(f"{name}: manifest.json schema 4 forbids kind {expected_kind!r}")
+
+            version_matches = manifest.get("version") == target_version
+            assets_need_patch = False
+            if normalized_assets is not None:
+                schema_ok = _is_exact_int(manifest.get("schema")) and manifest.get("schema") == 4
+                kind_ok = manifest.get("kind") in ("app", "service")
+                assets_ok = _manifest_assets_match(manifest.get("assets"), normalized_assets)
+                assets_need_patch = not (schema_ok and kind_ok and assets_ok)
+
+            if version_matches and not assets_need_patch:
                 segments = [("file", 0, file_size)]
                 tail_buf = b""
                 total_size = file_size
                 patched = False
             else:
                 manifest["version"] = target_version
+                if normalized_assets is not None:
+                    manifest["schema"] = 4
+                    if manifest.get("kind") is None:
+                        manifest["kind"] = expected_kind or "app"
+                    manifest["assets"] = normalized_assets
                 manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
                 manifest_sum = hashlib.sha256(manifest_bytes).hexdigest()
 
@@ -448,7 +524,7 @@ class PatchedZip:
                     h.update(tail_buf[seg_off : seg_off + seg_len])
             digest = h.hexdigest()
 
-        return cls(path, name, total_size, digest, manifest, patched, segments, tail_buf)
+        return cls(path, name, total_size, digest, manifest, patched, segments, tail_buf, assets_patched=assets_need_patch)
 
     def read_range(self, offset: int, length: int) -> bytes:
         if offset < 0 or length < 0 or offset + length > self.size:
@@ -489,11 +565,15 @@ class PatchedZip:
         return bytes(out)
 
 
-def hosted_key(toml_text: str) -> str:
+def parse_toml(toml_text: str) -> dict:
     try:
-        data = tomllib.loads(toml_text)
+        return tomllib.loads(toml_text)
     except tomllib.TOMLDecodeError as e:
         raise Failure(f"gizlet.toml is not valid TOML: {e}") from None
+
+
+def hosted_key(toml_text: str) -> str:
+    data = parse_toml(toml_text)
     hosted = data.get("hosted")
     if hosted is None or hosted == "":
         raise Failure(
@@ -509,11 +589,73 @@ def hosted_key(toml_text: str) -> str:
     return key
 
 
+def read_asset_pack_meta(path: Path) -> dict[str, str]:
+    """Read and validate root `asset.json` and container invariants of a `.gzla` shared asset pack."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            infos = z.infolist()
+            asset_infos = []
+            checksum_infos = []
+            for info in infos:
+                if info.flag_bits & 1:
+                    raise Failure(f"{path.name}: contains encrypted entry {info.filename!r}.")
+                land = _landing_name(info.filename)
+                if land == "manifest.json" or land.endswith("/manifest.json"):
+                    raise Failure(f"{path.name}: contains forbidden manifest.json ({info.filename!r}).")
+                if land == ".gizlet" or land.startswith(".gizlet/"):
+                    raise Failure(f"{path.name}: writes to reserved .gizlet/ directory ({info.filename!r}).")
+                if info.filename == "asset.json" and not info.is_dir():
+                    asset_infos.append(info)
+                elif info.filename == "CHECKSUMS" and not info.is_dir():
+                    checksum_infos.append(info)
+            if len(asset_infos) != 1:
+                raise Failure(
+                    f"{path.name}: " + ("has no asset.json at its root." if not asset_infos else "has asset.json twice.")
+                )
+            if len(checksum_infos) != 1:
+                raise Failure(
+                    f"{path.name}: " + ("has no CHECKSUMS at its root." if not checksum_infos else "has CHECKSUMS twice.")
+                )
+            asset_info = asset_infos[0]
+            if asset_info.file_size > MAX_ASSET_JSON_BYTES:
+                raise Failure(f"{path.name}: asset.json is larger than 64 KiB.")
+            with z.open(asset_info, "r") as stream:
+                raw = stream.read(MAX_ASSET_JSON_BYTES + 1)
+            if len(raw) > MAX_ASSET_JSON_BYTES:
+                raise Failure(f"{path.name}: asset.json is larger than 64 KiB.")
+            doc = json.loads(raw.decode("utf-8"))
+    except Failure:
+        raise
+    except (zipfile.BadZipFile, zlib.error, KeyError, NotImplementedError, OSError, UnicodeDecodeError, ValueError) as e:
+        raise Failure(f"{path.name} has no readable asset.json: {e}") from None
+
+    if not isinstance(doc, dict):
+        raise Failure(f"{path.name}: asset.json is not a JSON object.")
+    for forbidden in ("version", "target", "tier"):
+        if forbidden in doc:
+            raise Failure(f"{path.name}: asset.json must not contain {forbidden}.")
+    for field in doc:
+        if field not in ASSET_JSON_ALLOWED_KEYS:
+            raise Failure(f"{path.name}: asset.json has unexpected field {field!r}.")
+    if not _is_exact_int(doc.get("schema")) or doc.get("schema") != 1:
+        raise Failure(f"{path.name}: asset.json has schema {doc.get('schema')!r}; only 1 is supported.")
+    app_id = doc.get("id")
+    if not isinstance(app_id, str) or not app_id:
+        raise Failure(f"{path.name}: asset.json has no valid id.")
+    pack_name = doc.get("name")
+    if not isinstance(pack_name, str) or not ASSET_PACK_NAME.fullmatch(pack_name):
+        raise Failure(f"{path.name}: asset.json has invalid name {pack_name!r}.")
+    mount = doc.get("mount", "")
+    if not isinstance(mount, str):
+        raise Failure(f"{path.name}: asset.json mount must be a string.")
+    return {"id": app_id, "name": pack_name, "mount": mount}
+
+
 def package_pair(path: Path) -> tuple[str, str]:
     try:
         with zipfile.ZipFile(path) as z:
             manifest = json.loads(z.read("manifest.json"))
-    except (zipfile.BadZipFile, KeyError, OSError, ValueError) as e:
+    except (zipfile.BadZipFile, zlib.error, KeyError, NotImplementedError, OSError, ValueError) as e:
         raise Failure(f"{path.name} has no readable manifest.json: {e}") from None
     if not isinstance(manifest, dict):
         raise Failure(f"{path.name}: manifest.json is not a JSON object.")
@@ -689,6 +831,7 @@ class Build:
         self.project = Path(args.project)
         self.packages_dir = Path(args.packages)
         self.timeout = args.timeout_minutes * 60
+        self.reuse_assets = bool(getattr(args, "reuse_assets", False))
         self.store = Store(args.site, Token())
         self.summary = Summary()
 
@@ -698,6 +841,7 @@ class Build:
             toml_text = toml_path.read_text(encoding="utf-8")
         except OSError:
             raise Failure("No gizlet.toml at the repository root.") from None
+        toml_data = parse_toml(toml_text)
         key = hosted_key(toml_text)
         self.summary.key = key
         base = f"/gizlets/{key}"
@@ -705,10 +849,14 @@ class Build:
         packages = sorted(p for p in self.packages_dir.glob("*.gzl") if p.is_file())
         if not packages:
             raise Failure(f"The package artifact has no .gzl files at its root ({self.packages_dir}).")
+        asset_files = sorted(p for p in self.packages_dir.glob("*.gzla") if p.is_file())
 
         _, inspected = self.store.call("POST", "/hosted/inspect", {"gizlet_toml": toml_text}, auth=False)
         if inspected.get("hosted") and str(inspected["hosted"]).lower() != key:
             raise Failure(f"The Store read hosted = {inspected['hosted']} from gizlet.toml, not {key}.")
+
+        expected_id = inspected.get("id") or toml_data.get("id")
+        expected_kind = str(inspected.get("kind") or toml_data.get("kind") or "app")
 
         blobs: dict[str, RawBlob | PatchedZip] = {}
         art = []
@@ -718,7 +866,70 @@ class Build:
             art.append({"path": name, "size": blob.size, "sha256": blob.sha256})
             blobs.setdefault(blob.sha256, blob)
 
-        wanted = {(p.get("target"), p.get("tier")) for p in inspected.get("packages") or []}
+        declared_assets: list[dict[str, str]] = []
+        declared_by_name: dict[str, dict[str, str]] = {}
+        for item in inspected.get("assets") or []:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"]:
+                raise Failure(f"The Store returned an invalid asset entry: {item!r}.")
+            raw_mount = item.get("mount", "")
+            mount = "" if raw_mount is None else raw_mount
+            if not isinstance(mount, str):
+                raise Failure(f"The Store returned an invalid mount for asset {item['name']!r}.")
+            if item["name"] in declared_by_name:
+                raise Failure(f"The Store returned duplicate asset entry {item['name']!r}.")
+            entry = {
+                "name": item["name"],
+                "mount": mount,
+                "file": str(item.get("file") or ""),
+            }
+            declared_assets.append(entry)
+            declared_by_name[entry["name"]] = entry
+
+        found_assets: dict[str, Path] = {}
+        for path in asset_files:
+            meta = read_asset_pack_meta(path)
+            if expected_id and meta["id"] != expected_id:
+                raise Failure(f"{path.name}: asset.json has id {meta['id']!r}, expected {expected_id!r}.")
+            aname = meta["name"]
+            if aname not in declared_by_name:
+                raise Failure(f"{path.name} is asset pack {aname!r}, which no [[assets]] entry in gizlet.toml describes.")
+            expected_mount = declared_by_name[aname]["mount"]
+            if meta["mount"] != expected_mount:
+                raise Failure(f"{path.name}: asset.json has mount {meta['mount']!r}, gizlet.toml says {expected_mount!r}.")
+            if aname in found_assets:
+                raise Failure(f"{found_assets[aname].name} and {path.name} are both asset pack {aname!r}.")
+            found_assets[aname] = path
+
+        asset_requests: list[dict] = []
+        local_asset_blobs: dict[str, RawBlob] = {}
+        absent_assets: list[str] = []
+        for decl in declared_assets:
+            aname = decl["name"]
+            if aname in found_assets:
+                blob = RawBlob(found_assets[aname], found_assets[aname].name)
+                asset_requests.append({"name": aname, "size": blob.size, "sha256": blob.sha256})
+                local_asset_blobs[aname] = blob
+                blobs.setdefault(blob.sha256, blob)
+            elif self.reuse_assets:
+                print(f"Asset pack {aname}: not in artifact, requesting reuse from latest ready release", flush=True)
+                asset_requests.append({"name": aname, "reuse": True})
+            else:
+                absent_assets.append(aname)
+        if absent_assets:
+            raise Failure(
+                "The artifact has no .gzla asset pack for [[assets]] "
+                + ", ".join(absent_assets)
+                + ". Include *.gzla in the artifact, or pass --reuse-assets to reuse the latest ready release's asset packs."
+            )
+
+        wanted: dict[tuple[str, str], list[str]] = {}
+        for p in inspected.get("packages") or []:
+            pair = (p.get("target"), p.get("tier"))
+            pkg_assets = [str(a) for a in (p.get("assets") or [])]
+            for aname in pkg_assets:
+                if aname not in declared_by_name:
+                    raise Failure(f"The Store referenced undeclared asset pack {aname!r} for {pair[0]} {pair[1]}.")
+            wanted[pair] = pkg_assets
         found: dict[tuple[str, str], Path] = {}
         for path in packages:
             pair = package_pair(path)
@@ -727,7 +938,7 @@ class Build:
             if pair not in wanted:
                 raise Failure(f"{path.name} is a {pair[0]} {pair[1]} package, which no [[packages]] entry in gizlet.toml describes.")
             found[pair] = path
-        absent = sorted(wanted - found.keys(), key=str)
+        absent = sorted(wanted.keys() - found.keys(), key=str)
         if absent:
             raise Failure(
                 "The artifact has no package for the [[packages]] entries with "
@@ -736,7 +947,10 @@ class Build:
             )
 
         # Step 1: Reserve build #N via OIDC and obtain per-build upload_token.
-        _, opened = self.store.call("POST", f"{base}/builds", {"gizlet_toml": toml_text, "art": art})
+        open_body: dict[str, object] = {"gizlet_toml": toml_text, "art": art}
+        if asset_requests:
+            open_body["assets"] = asset_requests
+        _, opened = self.store.call("POST", f"{base}/builds", open_body)
         build, tag = opened["build"], opened["tag"]
         version = str(opened.get("version") or str(tag).removeprefix("v"))
         part_size = int(opened["part_size"])
@@ -749,11 +963,86 @@ class Build:
         self.summary.add("Tag", f"`{tag}`")
         set_outputs(build=build, tag=tag, version=version)
 
-        # Step 2: Patch each .gzl locally (zero-copy) to `version` and register final SHA-256s.
+        resolved_assets: list[dict] = []
+        resolved_by_name: dict[str, dict] = {}
+        if declared_assets:
+            raw_resolved = opened.get("resolved_assets")
+            if not isinstance(raw_resolved, list):
+                raise Failure("The Store did not return resolved_assets for this build's [[assets]].")
+            for item in raw_resolved:
+                if not isinstance(item, dict):
+                    raise Failure("The Store returned an invalid resolved_assets entry.")
+                aname = str(item.get("name") or "")
+                raw_mount = item.get("mount", "")
+                mount = "" if raw_mount is None else raw_mount
+                size = item.get("size")
+                sha256 = str(item.get("sha256") or "").lower()
+                if (
+                    not aname
+                    or not isinstance(mount, str)
+                    or not _is_exact_int(size)
+                    or size <= 0
+                    or not SHA256.fullmatch(sha256)
+                ):
+                    raise Failure(f"The Store returned an invalid resolved_assets entry for {aname or item!r}.")
+                if aname not in declared_by_name:
+                    raise Failure(f"The Store returned unexpected asset pack {aname!r} in resolved_assets.")
+                if aname in resolved_by_name:
+                    raise Failure(f"The Store returned duplicate asset pack {aname!r} in resolved_assets.")
+                if mount != declared_by_name[aname]["mount"]:
+                    raise Failure(
+                        f"The Store resolved asset pack {aname!r} with mount {mount!r}, expected {declared_by_name[aname]['mount']!r}."
+                    )
+                if aname in local_asset_blobs:
+                    local_blob = local_asset_blobs[aname]
+                    if size != local_blob.size or sha256 != local_blob.sha256:
+                        raise Failure(
+                            f"The Store resolved asset pack {aname!r} with unexpected digest/size ({sha256}, {size} B)."
+                        )
+                resolved_by_name[aname] = {
+                    "name": aname,
+                    "mount": mount,
+                    "file": str(item.get("file") or ""),
+                    "size": size,
+                    "sha256": sha256,
+                    "reused": bool(item.get("reused")),
+                }
+            missing_resolved = [a["name"] for a in declared_assets if a["name"] not in resolved_by_name]
+            if missing_resolved:
+                raise Failure(f"The Store did not resolve asset packs: {', '.join(missing_resolved)}.")
+            resolved_assets = [resolved_by_name[a["name"]] for a in declared_assets]
+
+        # Step 2: Patch each .gzl locally (zero-copy) to `version` (and Schema 4 `assets`) and register final SHA-256s.
         uploads = []
         for pair in sorted(found.keys()):
-            patched = PatchedZip.open(found[pair], version)
-            note = f"patched -> {version}" if patched.patched else f"already {version}"
+            pkg_asset_names = wanted[pair]
+            pkg_expected_assets = (
+                [
+                    {
+                        "name": resolved_by_name[aname]["name"],
+                        "mount": resolved_by_name[aname]["mount"],
+                        "size": resolved_by_name[aname]["size"],
+                        "sha256": resolved_by_name[aname]["sha256"],
+                    }
+                    for aname in pkg_asset_names
+                ]
+                if pkg_asset_names
+                else None
+            )
+            patched = PatchedZip.open(
+                found[pair],
+                version,
+                expected_assets=pkg_expected_assets,
+                expected_kind=expected_kind,
+            )
+            if patched.patched:
+                note = (
+                    f"patched -> {version}, schema 4 + {len(pkg_expected_assets)} asset pack{'s' if len(pkg_expected_assets) != 1 else ''}"
+                    if patched.assets_patched and pkg_expected_assets
+                    else f"patched -> {version}"
+                )
+            else:
+                note = f"already {version}" + (", schema 4" if pkg_expected_assets else "")
             print(f"Prepared {patched.name} ({human_size(patched.size)}, {note})", flush=True)
             uploads.append({"target": pair[0], "tier": pair[1], "size": patched.size, "sha256": patched.sha256})
             blobs.setdefault(patched.sha256, patched)
@@ -765,13 +1054,31 @@ class Build:
         missing = registered.get("missing") or []
 
         # Step 3: Concurrent 16 MiB x 3 uploads using upload_token only.
-        sent = self.upload_blobs(base, build, upload_token, missing, blobs, part_size)
-        self.summary.add(
-            "Uploaded",
-            f"{len(missing)} of {len(blobs)} files ({human_size(sent)}); the Store had the rest"
-            if len(missing) < len(blobs)
-            else f"{len(blobs)} files ({human_size(sent)})",
-        )
+        normalized_missing = self._normalize_missing(missing, blobs, part_size)
+        uploaded_shas = {item["sha256"] for item in normalized_missing}
+        sent = self.upload_blobs(base, build, upload_token, normalized_missing, blobs, part_size)
+        total_blobs = len(set(blobs.keys()) | {a["sha256"] for a in resolved_assets})
+
+        def update_transfer_summary() -> None:
+            self.summary.add(
+                "Uploaded",
+                f"{len(uploaded_shas)} of {total_blobs} files ({human_size(sent)}); the Store had the rest"
+                if len(uploaded_shas) < total_blobs
+                else f"{total_blobs} files ({human_size(sent)})",
+            )
+            if resolved_assets:
+                up_assets = [a for a in resolved_assets if a["sha256"] in uploaded_shas]
+                re_assets = [a for a in resolved_assets if a["sha256"] not in uploaded_shas]
+                parts_text = []
+                if up_assets:
+                    parts_text.append(f"{len(up_assets)} uploaded ({human_size(sum(a['size'] for a in up_assets))})")
+                if re_assets:
+                    parts_text.append(
+                        f"{len(re_assets)} reused ({human_size(sum(a['size'] for a in re_assets))}, 0 B uploaded)"
+                    )
+                self.summary.add("Assets", ", ".join(parts_text))
+
+        update_transfer_summary()
 
         # Step 4: Submit build (retry structured missing list once on 409 incomplete).
         try:
@@ -783,8 +1090,24 @@ class Build:
             left = err.get("missing") if "missing" in err else e.body.get("missing")
             again = self._normalize_missing(left or [], blobs, part_size)
             print(f"The Store still lacks {len(again)} blobs; uploading them again", flush=True)
-            self.upload_blobs(base, build, upload_token, again, blobs, part_size)
+            uploaded_shas.update(item["sha256"] for item in again)
+            sent += self.upload_blobs(base, build, upload_token, again, blobs, part_size)
+            update_transfer_summary()
             _, submitted = self.store.call("POST", f"{base}/builds/{build}/submit", {}, auth=False, bearer=upload_token)
+
+        for asset in resolved_assets:
+            if asset["sha256"] in uploaded_shas:
+                print(f"Asset pack {asset['name']}: uploaded ({human_size(asset['size'])})", flush=True)
+            elif asset["reused"]:
+                print(
+                    f"Asset pack {asset['name']}: reused from latest ready release ({human_size(asset['size'])}, 0 B uploaded)",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"Asset pack {asset['name']}: unchanged in Store ({human_size(asset['size'])}, 0 B uploaded)",
+                    flush=True,
+                )
 
         share_url = submitted.get("share_url") or ""
         status_url = submitted.get("status_url") or self.store.url(f"{base}/releases/{urllib.parse.quote(str(tag), safe='')}")
@@ -917,10 +1240,15 @@ class Build:
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--packages", required=True, help="directory with the .gzl packages at its root")
+    p.add_argument("--packages", required=True, help="directory with the .gzl (and optional .gzla) packages at its root")
     p.add_argument("--project", default=".", help="repository root, with gizlet.toml (default: .)")
     p.add_argument("--site", default="https://gizlet.io", help="Store site (default: https://gizlet.io)")
     p.add_argument("--timeout-minutes", type=float, default=10, help="how long to wait for the checks (default: 10)")
+    p.add_argument(
+        "--reuse-assets",
+        action="store_true",
+        help="reuse declared [[assets]] (.gzla) packs missing from --packages from the latest ready release",
+    )
     args = p.parse_args(argv)
     if not re.fullmatch(r"https?://[^/\s]+/?", args.site):
         p.error(f"--site must be an origin such as https://gizlet.io, not {args.site}")
