@@ -50,8 +50,8 @@ on:
         type: string
     secrets:
       OPENAI_API_KEY:
-        description: OpenAI API key passed explicitly by the caller.
-        required: true
+        description: Deprecated legacy secret (ignored; self-hosted runner uses CODEX_RESPONSES_API_ENDPOINT).
+        required: false
     outputs:
       conclusion:
         description: Conclusion of the Codex Code Review check.
@@ -104,7 +104,7 @@ jobs:
   review:
     needs: resolve
     if: needs.resolve.outputs.requested == 'true'
-    runs-on: ubuntu-latest
+    runs-on: gizlet-orbstack-arm64
     timeout-minutes: 60
     permissions:
       checks: write
@@ -153,7 +153,6 @@ jobs:
         id: prepare
         env:
           FETCH_TOKEN: ${{ github.token }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           set -euo pipefail
           fail() {
@@ -161,7 +160,8 @@ jobs:
             echo "::error title=Codex review preparation failed::$1"
             exit 1
           }
-          [ -n "$OPENAI_API_KEY" ] || fail "The calling workflow did not pass the OPENAI_API_KEY secret."
+          [ -n "${CODEX_RESPONSES_API_ENDPOINT:-}" ] || fail "Runner environment is missing CODEX_RESPONSES_API_ENDPOINT."
+          echo "::add-mask::$CODEX_RESPONSES_API_ENDPOINT"
           out="$RUNNER_TEMP/codex-review"
           git_dir="$RUNNER_TEMP/codex-review-pr.git"
           mkdir -p "$out"
@@ -191,6 +191,7 @@ jobs:
             echo "merge_base_sha=$merge_base"
             echo "diff_bytes=$bytes"
             echo "too_large=$too_large"
+            echo "responses_api_endpoint=$CODEX_RESPONSES_API_ENDPOINT"
           } >> "$GITHUB_OUTPUT"
           echo "Diff $merge_base..$head: $bytes bytes, $(wc -l < "$out/files.txt" | tr -d ' ') files."
 
@@ -224,13 +225,23 @@ jobs:
           cp "$RUNNER_TEMP/codex-review/files.txt" "$FILES_FILE"
           node .codex-review-source/.github/scripts/codex-review/prompt.mjs .codex-review/prompt.md
 
+      - name: Ensure setfacl is available for drop-sudo
+        if: steps.prepare.outputs.too_large == 'false' && steps.prepare.outputs.diff_bytes != '0'
+        run: |
+          set -euo pipefail
+          if ! command -v setfacl >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends acl
+          fi
+
       - name: Run Codex
         id: codex
         if: steps.prepare.outputs.too_large == 'false' && steps.prepare.outputs.diff_bytes != '0'
         continue-on-error: true
         uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
         with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          openai-api-key: magpie
+          responses-api-endpoint: ${{ steps.prepare.outputs.responses_api_endpoint }}
           prompt-file: ${{ github.workspace }}/.codex-review/prompt.md
           output-file: ${{ env.RESULT_FILE }}
           output-schema-file: ${{ github.workspace }}/.codex-review-source/.github/scripts/codex-review/review-output-schema.json

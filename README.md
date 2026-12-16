@@ -48,19 +48,20 @@ templates:
 5. Merge to the default branch; jobs run on the runners in the `RUNNERS`
    organization variable (see below).
 
-The `OPENAI_API_KEY` organization secret, and gizlet-bot's
-`GIZLET_BOT_CLIENT_ID` organization variable and `GIZLET_BOT_PRIVATE_KEY`
-organization secret, are available to every repository. gizlet-bot is a GitHub
-App owned by the organization and installed on all its repositories, with
-issues and pull requests write access and no webhook; triage comments as it
-because comments made with a workflow's `GITHUB_TOKEN` start no other
-workflow.
+gizlet-bot's `GIZLET_BOT_CLIENT_ID` organization variable and
+`GIZLET_BOT_PRIVATE_KEY` organization secret are available to every repository.
+gizlet-bot is a GitHub App owned by the organization and installed on all its
+repositories, with issues and pull requests write access and no webhook; triage
+comments as it because comments made with a workflow's `GITHUB_TOKEN` start no
+other workflow.
 
 ## Runners
 
-Triage, Codex review and the check start/finish jobs (GitHub API calls only)
-run on GitHub-hosted runners. Every build, test,
-package and release job runs on the self-hosted runner that the `RUNNERS`
+Triage, Codex review's `resolve` job and the check start/finish jobs (GitHub
+API calls only) run on GitHub-hosted runners. Codex review's `review` job runs
+on `gizlet-orbstack-arm64` using the runner's `CODEX_RESPONSES_API_ENDPOINT`
+environment variable (no `OPENAI_API_KEY` secret is required). Every build,
+test, package and release job runs on the self-hosted runner that the `RUNNERS`
 organization variable names for its platform. `RUNNERS` is a JSON object whose
 values are `runs-on` strings, normally ARC scale set names:
 
@@ -162,8 +163,9 @@ during the review, or Codex does not return a valid result.
 - The workspace is the trusted base branch. The PR head is fetched as Git
   objects only to produce a diff and is never checked out or executed, so fork
   PRs can be reviewed.
-- Codex runs through `openai/codex-action` with the `:read-only` permission
-  profile and without sudo. The diff is treated as untrusted input.
+- Codex runs on `gizlet-orbstack-arm64` through `openai/codex-action` against
+  the runner-provided `CODEX_RESPONSES_API_ENDPOINT` with the `:read-only`
+  permission profile and without sudo. The diff is treated as untrusted input.
 - Mentions in model output are neutralized before publishing.
 
 | Input | Default | Purpose |
