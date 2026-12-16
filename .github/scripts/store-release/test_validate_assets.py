@@ -8,6 +8,7 @@ import importlib.util
 import json
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -17,6 +18,7 @@ SCRIPT = Path(__file__).with_name("validate_assets.py")
 SPEC = importlib.util.spec_from_file_location("store_release_validate_assets", SCRIPT)
 assert SPEC and SPEC.loader
 MOD = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = MOD
 SPEC.loader.exec_module(MOD)
 
 

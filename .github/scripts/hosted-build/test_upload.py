@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import threading
 import unittest
@@ -21,6 +22,7 @@ SCRIPT = Path(__file__).with_name("upload.py")
 SPEC = importlib.util.spec_from_file_location("hosted_build_upload", SCRIPT)
 assert SPEC and SPEC.loader
 MOD = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = MOD
 SPEC.loader.exec_module(MOD)
 
 
