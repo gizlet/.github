@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Validate `.gzl` packages and `.gzla` shared asset packs before publishing a GitHub Release.
 
-Checks `gizlet.toml` `[[assets]]` / `[[packages]].assets`, `.gzla` container safety,
-`asset.json` (Schema 1), `CHECKSUMS` integrity, `.gzl` Schema 4 `manifest.assets`
-consistency, cross-pack path disjointness, and combined size/entry limits.
+Checks `gizlet.toml` `[[assets]]` / `[[packages]].assets` (Schema 4 & Schema 5),
+`.gzla` container safety, `asset.json` (Schema 1), `CHECKSUMS` integrity,
+`.gzl` Schema 4/5 `manifest.assets` consistency, cross-pack and local-slot mount
+disjointness, runner local `entry` rules, and combined size/entry limits.
 Standard library only.
 
     validate_assets.py --packages DIR --toml PATH
@@ -39,6 +40,7 @@ UNICODE_PATH_EXTRA_ID = 0x7075
 UTF8_FLAG = 1 << 11
 
 S_IFMT = 0o170000
+S_IFREG = 0o100000
 S_IFLNK = 0o120000
 SPECIAL_MODES = {
     0o020000: "a character device",
@@ -47,12 +49,42 @@ SPECIAL_MODES = {
     0o140000: "a socket",
 }
 
+ASSET_KINDS = ("dir", "file")
+MAX_TITLE_LEN = 80
+MAX_DETECT_RULES = 4
+MAX_DETECT_DIRS = 8
+MAX_DETECT_FILES = 16
+MAX_DETECT_EXCLUDE = 8
+MAX_DETECT_EXTENSIONS = 8
+MAX_DETECT_SHA256 = 16
+MAX_DETECT_CHECKS = 4
+MAX_DETECT_OFFSET = 1024 * 1024
+MAX_DETECT_LITERAL_BYTES = 64
+MAX_DETECT_EQUALS_ITEMS = 16
+MAX_DETECT_HEAD_BYTES = 65536
+MAX_DETECT_ZIP_ENTRIES = 8
+MAX_SAFE_INT = (1 << 53) - 1
+
 ASSET_PACK_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+ASSET_FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,199}$")
+LANG_TAG = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
+SHA256_LOWER = re.compile(r"^[0-9a-f]{64}$")
+DETECT_EXT = re.compile(r"^\.[a-z0-9][a-z0-9._+-]{0,15}$")
 CHECKSUM_LINE = re.compile(r"^([0-9a-f]{64})  (.+?)\r?$")
 DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
 ASSET_JSON_ALLOWED = frozenset({"schema", "id", "name", "mount"})
 ASSET_JSON_FORBIDDEN = ("version", "target", "tier")
+TOML_ASSET_KEYS = frozenset({"name", "mount", "kind", "download", "required", "title", "titles", "detect"})
 MANIFEST_ASSET_KEYS = frozenset({"name", "mount", "size", "sha256"})
+MANIFEST_ASSET_KEYS_V5 = frozenset(
+    {"name", "mount", "kind", "download", "required", "title", "titles", "detect", "size", "sha256"}
+)
+DETECT_DIR_KEYS = frozenset({"steam_app_id", "dirs", "files", "exclude", "root", "checks"})
+DETECT_FILE_KEYS = frozenset({"extensions", "sha256", "checks"})
+DETECT_CHECK_FILE_KEYS = frozenset(
+    {"min_bytes", "max_bytes", "offset", "equals", "contains", "head_bytes", "zip_entries", "head_sha256"}
+)
+DETECT_CHECK_DIR_KEYS = DETECT_CHECK_FILE_KEYS | {"file"}
 
 
 class ValidationError(Exception):
@@ -102,6 +134,402 @@ def is_asset_mount(s: str) -> bool:
 def landing_name(name: str) -> str:
     trimmed = name[:-1] if name.endswith("/") else name
     return unicodedata.normalize("NFC", trimmed).lower()
+
+
+def is_asset_name(s: str) -> bool:
+    return bool(ASSET_FILE_NAME.fullmatch(s)) and ".." not in s
+
+
+def is_detect_path(s: object) -> bool:
+    return isinstance(s, str) and is_package_path(s) and not has_control_chars(s)
+
+
+def is_detect_dir_name(s: object) -> bool:
+    return (
+        isinstance(s, str)
+        and 0 < len(s) <= 200
+        and bool(s.strip())
+        and not any(ch in s for ch in ("/", "\\", ":"))
+        and not has_control_chars(s)
+        and s not in (".", "..")
+    )
+
+
+def is_detect_extension(s: object) -> bool:
+    return isinstance(s, str) and bool(DETECT_EXT.fullmatch(s)) and ".." not in s and not s.endswith(".")
+
+
+def detect_literal(v: object, field: str) -> str:
+    if not isinstance(v, str) or len(v) == 0 or len(v.encode("utf-8")) > MAX_DETECT_LITERAL_BYTES:
+        raise ValidationError(
+            f"gizlet.toml: {field} must be a non-empty string of at most {MAX_DETECT_LITERAL_BYTES} UTF-8 bytes."
+        )
+    return v
+
+
+def parse_str_field(v: object, field: str, max_len: int = MAX_TITLE_LEN) -> str:
+    if not isinstance(v, str) or not v.strip() or len(v) > max_len:
+        raise ValidationError(f"gizlet.toml: {field} must be a non-empty string of at most {max_len} characters.")
+    return v.strip()
+
+
+def parse_lang_map(v: object, field: str, max_len: int = MAX_TITLE_LEN) -> dict[str, str]:
+    if not isinstance(v, dict):
+        raise ValidationError(f"gizlet.toml: {field} must be a table of language tags.")
+    out: dict[str, str] = {}
+    for k, val in v.items():
+        if not isinstance(k, str) or not LANG_TAG.fullmatch(k):
+            raise ValidationError(f"gizlet.toml: {field}.{k} is not a language tag.")
+        out[k] = parse_str_field(val, f"{field}.{k}", max_len)
+    return out
+
+
+def asset_uses_schema5(decl: dict[str, object]) -> bool:
+    return (
+        decl.get("kind", "dir") != "dir"
+        or decl.get("download", True) is False
+        or decl.get("required", True) is False
+        or bool(decl.get("title"))
+        or bool(decl.get("titles"))
+        or bool(decl.get("detect"))
+    )
+
+
+def is_local_mountable_asset(decl: dict[str, object]) -> bool:
+    return decl.get("download", True) is False or bool(decl.get("detect"))
+
+
+def mounts_overlap(a: str, b: str) -> bool:
+    la = unicodedata.normalize("NFC", a).lower()
+    lb = unicodedata.normalize("NFC", b).lower()
+    if la == lb or la == "" or lb == "":
+        return True
+    return la.startswith(f"{lb}/") or lb.startswith(f"{la}/")
+
+
+def canonical_json(v: object) -> str:
+    return json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def normalize_detect_rules(raw: object) -> object:
+    if not isinstance(raw, list):
+        return raw
+    out_rules: list[object] = []
+    for rule in raw:
+        if not isinstance(rule, dict):
+            out_rules.append(rule)
+            continue
+        out: dict[str, object] = {}
+        for k, v in rule.items():
+            if k == "root" and v == "":
+                continue
+            if k in ("dirs", "exclude", "sha256", "checks") and isinstance(v, list) and len(v) == 0:
+                continue
+            if k == "checks" and isinstance(v, list):
+                norm_checks: list[object] = []
+                for chk in v:
+                    if not isinstance(chk, dict):
+                        norm_checks.append(chk)
+                        continue
+                    c_out: dict[str, object] = {}
+                    for ck, cv in chk.items():
+                        if ck == "head_bytes" and is_exact_int(cv) and cv == 4096 and "contains" in chk:
+                            continue
+                        c_out[ck] = cv
+                    norm_checks.append(c_out)
+                out[k] = norm_checks
+                continue
+            out[k] = v
+        out_rules.append(out)
+    return out_rules
+
+
+def entry_in_local_asset(entry: str, pkg_decls: list[dict[str, object]]) -> bool:
+    for decl in pkg_decls:
+        if decl.get("download", True) is not False:
+            continue
+        mount = str(decl["mount"])
+        if decl.get("kind", "dir") == "file":
+            if mount != "" and entry == mount:
+                return True
+        elif mount == "" or entry.startswith(f"{mount}/"):
+            return True
+    return False
+
+
+def parse_detect_check(raw: object, field: str, kind: str, rule_files: list[str]) -> dict[str, object]:
+    if not isinstance(raw, dict):
+        raise ValidationError(f"gizlet.toml: {field} must be a table.")
+    if kind == "file" and "file" in raw:
+        raise ValidationError(f'gizlet.toml: {field}.file is only allowed when kind = "dir".')
+    allowed = DETECT_CHECK_DIR_KEYS if kind == "dir" else DETECT_CHECK_FILE_KEYS
+    for key in raw:
+        if key not in allowed:
+            raise ValidationError(f"gizlet.toml: {field}.{key} is not a gizlet.toml field.")
+
+    out: dict[str, object] = {}
+    if kind == "dir":
+        chk_file = raw.get("file")
+        if not is_detect_path(chk_file):
+            raise ValidationError(f"gizlet.toml: {field}.file must be a canonical relative path listed in files.")
+        assert isinstance(chk_file, str)
+        if chk_file not in rule_files:
+            raise ValidationError(f"gizlet.toml: {field}.file {chk_file!r} must appear in the rule's files list.")
+        out["file"] = chk_file
+
+    has_condition = False
+    if "min_bytes" in raw:
+        v = raw["min_bytes"]
+        if not is_exact_int(v) or v < 0 or v > MAX_SAFE_INT:
+            raise ValidationError(f"gizlet.toml: {field}.min_bytes must be a non-negative integer.")
+        out["min_bytes"] = v
+        has_condition = True
+    if "max_bytes" in raw:
+        v = raw["max_bytes"]
+        if not is_exact_int(v) or v < 0 or v > MAX_SAFE_INT:
+            raise ValidationError(f"gizlet.toml: {field}.max_bytes must be a non-negative integer.")
+        out["max_bytes"] = v
+        has_condition = True
+    if "min_bytes" in out and "max_bytes" in out and out["min_bytes"] > out["max_bytes"]:  # type: ignore[operator]
+        raise ValidationError(
+            f"gizlet.toml: {field}.min_bytes ({out['min_bytes']}) must not exceed max_bytes ({out['max_bytes']})."
+        )
+
+    if "offset" in raw or "equals" in raw:
+        if "offset" not in raw or "equals" not in raw:
+            raise ValidationError(f"gizlet.toml: {field}: offset and equals must be specified together.")
+        off = raw["offset"]
+        if not is_exact_int(off) or off < 0 or off > MAX_DETECT_OFFSET:
+            raise ValidationError(f"gizlet.toml: {field}.offset must be an integer between 0 and {MAX_DETECT_OFFSET}.")
+        out["offset"] = off
+        eq = raw["equals"]
+        if isinstance(eq, str):
+            out["equals"] = detect_literal(eq, f"{field}.equals")
+        elif isinstance(eq, list) and 1 <= len(eq) <= MAX_DETECT_EQUALS_ITEMS:
+            seen_eq: set[str] = set()
+            eq_items: list[str] = []
+            for j, item in enumerate(eq):
+                s = detect_literal(item, f"{field}.equals[{j}]")
+                if s in seen_eq:
+                    raise ValidationError(f"gizlet.toml: {field}.equals lists {s!r} twice.")
+                seen_eq.add(s)
+                eq_items.append(s)
+            out["equals"] = eq_items
+        else:
+            raise ValidationError(
+                f"gizlet.toml: {field}.equals must be a non-empty string or a list of 1 to {MAX_DETECT_EQUALS_ITEMS} strings."
+            )
+        has_condition = True
+
+    if "head_bytes" in raw and "contains" not in raw:
+        raise ValidationError(f"gizlet.toml: {field}.head_bytes requires contains.")
+    if "contains" in raw:
+        out["contains"] = detect_literal(raw["contains"], f"{field}.contains")
+        if "head_bytes" in raw:
+            hb = raw["head_bytes"]
+            if not is_exact_int(hb) or hb < 1 or hb > MAX_DETECT_HEAD_BYTES:
+                raise ValidationError(
+                    f"gizlet.toml: {field}.head_bytes must be an integer between 1 and {MAX_DETECT_HEAD_BYTES}."
+                )
+            out["head_bytes"] = hb
+        has_condition = True
+
+    if "zip_entries" in raw:
+        ze = raw["zip_entries"]
+        if not isinstance(ze, list) or len(ze) < 1 or len(ze) > MAX_DETECT_ZIP_ENTRIES:
+            raise ValidationError(
+                f"gizlet.toml: {field}.zip_entries must be a list of 1 to {MAX_DETECT_ZIP_ENTRIES} canonical relative paths."
+            )
+        seen_ze: set[str] = set()
+        ze_items: list[str] = []
+        for j, item in enumerate(ze):
+            if not is_detect_path(item):
+                raise ValidationError(f"gizlet.toml: {field}.zip_entries[{j}] {item!r} is not a canonical relative path.")
+            assert isinstance(item, str)
+            if item in seen_ze:
+                raise ValidationError(f"gizlet.toml: {field}.zip_entries lists {item!r} twice.")
+            seen_ze.add(item)
+            ze_items.append(item)
+        out["zip_entries"] = ze_items
+        has_condition = True
+
+    if "head_sha256" in raw:
+        hs = raw["head_sha256"]
+        if not isinstance(hs, list) or len(hs) < 1 or len(hs) > MAX_DETECT_SHA256:
+            raise ValidationError(
+                f"gizlet.toml: {field}.head_sha256 must be a list of 1 to {MAX_DETECT_SHA256} lowercase SHA-256 hex digests."
+            )
+        seen_hs: set[str] = set()
+        hs_items: list[str] = []
+        for j, item in enumerate(hs):
+            if not isinstance(item, str) or not SHA256_LOWER.fullmatch(item):
+                raise ValidationError(f"gizlet.toml: {field}.head_sha256[{j}] must be 64 lowercase hex characters.")
+            if item in seen_hs:
+                raise ValidationError(f"gizlet.toml: {field}.head_sha256 lists {item} twice.")
+            seen_hs.add(item)
+            hs_items.append(item)
+        out["head_sha256"] = hs_items
+        has_condition = True
+
+    if not has_condition:
+        raise ValidationError(
+            f"gizlet.toml: {field} must specify at least one condition (min_bytes/max_bytes, offset+equals, contains, zip_entries, or head_sha256)."
+        )
+    return out
+
+
+def parse_detect_rules(raw: object, field: str, kind: str) -> list[dict[str, object]]:
+    if not isinstance(raw, list) or len(raw) > MAX_DETECT_RULES:
+        raise ValidationError(f"gizlet.toml: {field} must be a list of at most {MAX_DETECT_RULES}.")
+    rules: list[dict[str, object]] = []
+    for i, entry in enumerate(raw):
+        rf = f"{field}[{i}]"
+        if not isinstance(entry, dict):
+            raise ValidationError(f"gizlet.toml: {rf} must be a table.")
+
+        if kind == "dir":
+            for bad in ("extensions", "sha256"):
+                if bad in entry:
+                    raise ValidationError(f'gizlet.toml: {rf}.{bad} is only allowed when kind = "file".')
+            for key in entry:
+                if key not in DETECT_DIR_KEYS:
+                    raise ValidationError(f"gizlet.toml: {rf}.{key} is not a gizlet.toml field.")
+
+            raw_files = entry.get("files")
+            if not isinstance(raw_files, list) or len(raw_files) < 1 or len(raw_files) > MAX_DETECT_FILES:
+                raise ValidationError(
+                    f"gizlet.toml: {rf}.files must be a list of 1 to {MAX_DETECT_FILES} canonical relative paths."
+                )
+            seen_files: set[str] = set()
+            files: list[str] = []
+            for j, item in enumerate(raw_files):
+                if not is_detect_path(item):
+                    raise ValidationError(f"gizlet.toml: {rf}.files[{j}] {item!r} is not a canonical relative path.")
+                assert isinstance(item, str)
+                if item in seen_files:
+                    raise ValidationError(f"gizlet.toml: {rf}.files lists {item!r} twice.")
+                seen_files.add(item)
+                files.append(item)
+
+            rule: dict[str, object] = {"files": files}
+
+            if "steam_app_id" in entry:
+                sid = entry["steam_app_id"]
+                if not is_exact_int(sid) or sid < 1 or sid > MAX_SAFE_INT:
+                    raise ValidationError(f"gizlet.toml: {rf}.steam_app_id must be a positive integer.")
+                rule["steam_app_id"] = sid
+
+            if "dirs" in entry:
+                raw_dirs = entry["dirs"]
+                if not isinstance(raw_dirs, list) or len(raw_dirs) > MAX_DETECT_DIRS:
+                    raise ValidationError(f"gizlet.toml: {rf}.dirs must be a list of at most {MAX_DETECT_DIRS}.")
+                seen_dirs: set[str] = set()
+                dirs: list[str] = []
+                for j, item in enumerate(raw_dirs):
+                    if not is_detect_dir_name(item):
+                        raise ValidationError(
+                            f"gizlet.toml: {rf}.dirs[{j}] {item!r} must be a single-segment directory name."
+                        )
+                    assert isinstance(item, str)
+                    if item in seen_dirs:
+                        raise ValidationError(f"gizlet.toml: {rf}.dirs lists {item!r} twice.")
+                    seen_dirs.add(item)
+                    dirs.append(item)
+                if dirs:
+                    rule["dirs"] = dirs
+
+            if "exclude" in entry:
+                raw_exc = entry["exclude"]
+                if not isinstance(raw_exc, list) or len(raw_exc) > MAX_DETECT_EXCLUDE:
+                    raise ValidationError(f"gizlet.toml: {rf}.exclude must be a list of at most {MAX_DETECT_EXCLUDE}.")
+                seen_exc: set[str] = set()
+                exclude: list[str] = []
+                for j, item in enumerate(raw_exc):
+                    if not is_detect_path(item):
+                        raise ValidationError(
+                            f"gizlet.toml: {rf}.exclude[{j}] {item!r} is not a canonical relative path."
+                        )
+                    assert isinstance(item, str)
+                    if item in seen_exc:
+                        raise ValidationError(f"gizlet.toml: {rf}.exclude lists {item!r} twice.")
+                    seen_exc.add(item)
+                    exclude.append(item)
+                if exclude:
+                    rule["exclude"] = exclude
+
+            if "root" in entry:
+                root = entry["root"]
+                if not isinstance(root, str) or (root != "" and not is_detect_path(root)):
+                    raise ValidationError(
+                        f"gizlet.toml: {rf}.root {root!r} must be empty or a canonical relative path."
+                    )
+                if root != "":
+                    rule["root"] = root
+
+            if "checks" in entry:
+                raw_checks = entry["checks"]
+                if not isinstance(raw_checks, list) or len(raw_checks) > MAX_DETECT_CHECKS:
+                    raise ValidationError(f"gizlet.toml: {rf}.checks must be a list of at most {MAX_DETECT_CHECKS}.")
+                checks = [parse_detect_check(c, f"{rf}.checks[{j}]", "dir", files) for j, c in enumerate(raw_checks)]
+                if checks:
+                    rule["checks"] = checks
+
+            rules.append(rule)
+            continue
+
+        for bad in ("steam_app_id", "dirs", "files", "exclude", "root"):
+            if bad in entry:
+                raise ValidationError(f'gizlet.toml: {rf}.{bad} is only allowed when kind = "dir".')
+        for key in entry:
+            if key not in DETECT_FILE_KEYS:
+                raise ValidationError(f"gizlet.toml: {rf}.{key} is not a gizlet.toml field.")
+
+        raw_exts = entry.get("extensions")
+        if not isinstance(raw_exts, list) or len(raw_exts) < 1 or len(raw_exts) > MAX_DETECT_EXTENSIONS:
+            raise ValidationError(
+                f"gizlet.toml: {rf}.extensions must be a list of 1 to {MAX_DETECT_EXTENSIONS} lowercase dot-prefixed extensions."
+            )
+        seen_exts: set[str] = set()
+        extensions: list[str] = []
+        for j, item in enumerate(raw_exts):
+            if not is_detect_extension(item):
+                raise ValidationError(
+                    f'gizlet.toml: {rf}.extensions[{j}] {item!r} must be a lowercase dot-prefixed extension such as ".gba".'
+                )
+            assert isinstance(item, str)
+            if item in seen_exts:
+                raise ValidationError(f"gizlet.toml: {rf}.extensions lists {item!r} twice.")
+            seen_exts.add(item)
+            extensions.append(item)
+
+        rule = {"extensions": extensions}
+
+        if "sha256" in entry:
+            raw_sha = entry["sha256"]
+            if not isinstance(raw_sha, list) or len(raw_sha) > MAX_DETECT_SHA256:
+                raise ValidationError(f"gizlet.toml: {rf}.sha256 must be a list of at most {MAX_DETECT_SHA256}.")
+            seen_sha: set[str] = set()
+            shas: list[str] = []
+            for j, item in enumerate(raw_sha):
+                if not isinstance(item, str) or not SHA256_LOWER.fullmatch(item):
+                    raise ValidationError(f"gizlet.toml: {rf}.sha256[{j}] must be 64 lowercase hex characters.")
+                if item in seen_sha:
+                    raise ValidationError(f"gizlet.toml: {rf}.sha256 lists {item} twice.")
+                seen_sha.add(item)
+                shas.append(item)
+            if shas:
+                rule["sha256"] = shas
+
+        if "checks" in entry:
+            raw_checks = entry["checks"]
+            if not isinstance(raw_checks, list) or len(raw_checks) > MAX_DETECT_CHECKS:
+                raise ValidationError(f"gizlet.toml: {rf}.checks must be a list of at most {MAX_DETECT_CHECKS}.")
+            checks = [parse_detect_check(c, f"{rf}.checks[{j}]", "file", []) for j, c in enumerate(raw_checks)]
+            if checks:
+                rule["checks"] = checks
+
+        rules.append(rule)
+    return rules
 
 
 def extra_ids(extra: bytes) -> list[int] | None:
@@ -218,9 +646,20 @@ class CheckedAssetPack:
     entries: int
     unpacked: int
     mounted: dict[str, tuple[str, bool]]
+    regular_paths: set[str]
 
 
-def parse_toml_assets(toml_path: Path) -> tuple[str, str, list[dict[str, str]], dict[tuple[str, str], list[str]]]:
+@dataclass
+class PackageDecl:
+    assets: list[str]
+    entry: str | None = None
+    runner: str | None = None
+    payload: str | None = None
+
+
+def parse_toml_assets(
+    toml_path: Path,
+) -> tuple[str, str, list[dict[str, object]], dict[tuple[str, str], PackageDecl]]:
     try:
         raw = toml_path.read_text(encoding="utf-8")
     except OSError as e:
@@ -239,8 +678,8 @@ def parse_toml_assets(toml_path: Path) -> tuple[str, str, list[dict[str, str]], 
     if kind not in ("app", "service", "runtime"):
         raise ValidationError(f"gizlet.toml has invalid kind {kind!r}.")
 
-    declared_assets: list[dict[str, str]] = []
-    declared_names: set[str] = set()
+    declared_assets: list[dict[str, object]] = []
+    declared_by_name: dict[str, dict[str, object]] = {}
     if "assets" in doc:
         if kind == "runtime":
             raise ValidationError("gizlet.toml: a runtime cannot declare [[assets]].")
@@ -248,30 +687,74 @@ def parse_toml_assets(toml_path: Path) -> tuple[str, str, list[dict[str, str]], 
         if not isinstance(raw_assets, list) or len(raw_assets) > MAX_ASSETS:
             raise ValidationError(f"gizlet.toml: [[assets]] must list at most {MAX_ASSETS} asset packs.")
         for i, item in enumerate(raw_assets):
+            field = f"assets[{i}]"
             if not isinstance(item, dict):
-                raise ValidationError(f"gizlet.toml: assets[{i}] must be a table.")
+                raise ValidationError(f"gizlet.toml: {field} must be a table.")
             for key in item:
-                if key not in ("name", "mount"):
-                    raise ValidationError(f"gizlet.toml: assets[{i}].{key} is not a valid [[assets]] field.")
+                if key not in TOML_ASSET_KEYS:
+                    raise ValidationError(f"gizlet.toml: {field}.{key} is not a valid [[assets]] field.")
             name = item.get("name")
             if not isinstance(name, str) or not ASSET_PACK_NAME.fullmatch(name):
                 raise ValidationError(
-                    f"gizlet.toml: assets[{i}].name {name!r} must match ^[a-z0-9][a-z0-9._-]{{0,31}}$."
+                    f"gizlet.toml: {field}.name {name!r} must match ^[a-z0-9][a-z0-9._-]{{0,31}}$."
                 )
-            if name in declared_names:
-                raise ValidationError(f"gizlet.toml: assets[{i}].name {name!r} is listed twice.")
-            declared_names.add(name)
+            if name in declared_by_name:
+                raise ValidationError(f"gizlet.toml: {field}.name {name!r} is listed twice.")
+
+            asset_kind = item.get("kind", "dir")
+            if not isinstance(asset_kind, str) or asset_kind not in ASSET_KINDS:
+                raise ValidationError(f"gizlet.toml: {field}.kind must be {' or '.join(ASSET_KINDS)}.")
+
+            download = item.get("download", True)
+            if not isinstance(download, bool):
+                raise ValidationError(f"gizlet.toml: {field}.download must be true or false.")
+
+            required = item.get("required", True)
+            if not isinstance(required, bool):
+                raise ValidationError(f"gizlet.toml: {field}.required must be true or false.")
+
             mount = item.get("mount", "")
             if not isinstance(mount, str) or not is_asset_mount(mount):
                 raise ValidationError(
-                    f"gizlet.toml: assets[{i}].mount {mount!r} must be empty or a canonical relative POSIX path outside .gizlet/."
+                    f"gizlet.toml: {field}.mount {mount!r} must be empty or a canonical relative POSIX path outside .gizlet/."
                 )
-            declared_assets.append({"name": name, "mount": mount, "file": f"{app_id}-assets-{name}.gzla"})
+            if asset_kind == "file" and mount == "":
+                raise ValidationError(f'gizlet.toml: {field}.mount must be a non-empty relative path when kind = "file".')
+
+            title: str | None = None
+            if "title" in item:
+                title = parse_str_field(item["title"], f"{field}.title", MAX_TITLE_LEN)
+            titles: dict[str, str] = {}
+            if "titles" in item:
+                titles = parse_lang_map(item["titles"], f"{field}.titles", MAX_TITLE_LEN)
+            detect: list[dict[str, object]] = []
+            if "detect" in item:
+                detect = parse_detect_rules(item["detect"], f"{field}.detect", asset_kind)
+
+            file_name = ""
+            if download:
+                file_name = f"{app_id}-assets-{name}.gzla"
+                if not is_asset_name(file_name):
+                    raise ValidationError(f"gizlet.toml: {field}: the asset pack name {file_name} is too long.")
+
+            decl: dict[str, object] = {
+                "name": name,
+                "mount": mount,
+                "file": file_name,
+                "kind": asset_kind,
+                "download": download,
+                "required": required,
+                "title": title,
+                "titles": titles,
+                "detect": detect,
+            }
+            declared_assets.append(decl)
+            declared_by_name[name] = decl
 
     raw_packages = doc.get("packages")
     if not isinstance(raw_packages, list) or not raw_packages:
         raise ValidationError("gizlet.toml must list at least one [[packages]] entry.")
-    pkg_specs: dict[tuple[str, str], list[str]] = {}
+    pkg_specs: dict[tuple[str, str], PackageDecl] = {}
     referenced_assets: set[str] = set()
     for i, pkg in enumerate(raw_packages):
         if not isinstance(pkg, dict):
@@ -283,6 +766,40 @@ def parse_toml_assets(toml_path: Path) -> tuple[str, str, list[dict[str, str]], 
         pair = (target, tier)
         if pair in pkg_specs:
             raise ValidationError(f"gizlet.toml: packages[{i}] lists {target} ({tier}) twice.")
+
+        entry: str | None = None
+        if "entry" in pkg:
+            raw_entry = pkg["entry"]
+            if not isinstance(raw_entry, str) or not is_package_path(raw_entry):
+                raise ValidationError(
+                    f"gizlet.toml: packages[{i}].entry {raw_entry!r} is not a canonical path inside the package."
+                )
+            entry = raw_entry
+        elif kind != "runtime":
+            raise ValidationError(f"gizlet.toml: packages[{i}].entry is required for {kind} packages.")
+
+        runner: str | None = None
+        if "runner" in pkg:
+            if kind != "app":
+                raise ValidationError(f"gizlet.toml: packages[{i}].runner is only for apps.")
+            raw_runner = pkg["runner"]
+            if not isinstance(raw_runner, str) or not raw_runner.strip():
+                raise ValidationError(f"gizlet.toml: packages[{i}].runner must be a non-empty source key.")
+            runner = raw_runner.strip()
+
+        payload: str | None = None
+        if "payload" in pkg:
+            if kind != "app":
+                raise ValidationError(f"gizlet.toml: packages[{i}].payload is only for apps.")
+            if runner is None:
+                raise ValidationError(f"gizlet.toml: packages[{i}].payload requires runner.")
+            raw_payload = pkg["payload"]
+            if not isinstance(raw_payload, str) or not is_package_path(raw_payload):
+                raise ValidationError(
+                    f"gizlet.toml: packages[{i}].payload {raw_payload!r} is not a canonical path inside the package."
+                )
+            payload = raw_payload
+
         refs: list[str] = []
         if "assets" in pkg:
             if kind == "runtime":
@@ -292,7 +809,7 @@ def parse_toml_assets(toml_path: Path) -> tuple[str, str, list[dict[str, str]], 
                 raise ValidationError(f"gizlet.toml: packages[{i}].assets must list at most {MAX_ASSETS} names.")
             seen_refs: set[str] = set()
             for j, ref in enumerate(raw_refs):
-                if not isinstance(ref, str) or ref not in declared_names:
+                if not isinstance(ref, str) or ref not in declared_by_name:
                     raise ValidationError(
                         f"gizlet.toml: packages[{i}].assets[{j}] {ref!r} is not declared in [[assets]]."
                     )
@@ -301,9 +818,20 @@ def parse_toml_assets(toml_path: Path) -> tuple[str, str, list[dict[str, str]], 
                 seen_refs.add(ref)
                 referenced_assets.add(ref)
                 refs.append(ref)
-        pkg_specs[pair] = refs
 
-    unreferenced = [a["name"] for a in declared_assets if a["name"] not in referenced_assets]
+            local_mountable = [declared_by_name[n] for n in refs if is_local_mountable_asset(declared_by_name[n])]
+            for a_idx, slot_a in enumerate(local_mountable):
+                for slot_b in local_mountable[a_idx + 1 :]:
+                    if mounts_overlap(str(slot_a["mount"]), str(slot_b["mount"])):
+                        raise ValidationError(
+                            f"gizlet.toml: packages[{i}].assets: locally mountable slots "
+                            f"{slot_a['name']!r} (mount {slot_a['mount']!r}) and "
+                            f"{slot_b['name']!r} (mount {slot_b['mount']!r}) have overlapping mount paths."
+                        )
+
+        pkg_specs[pair] = PackageDecl(assets=refs, entry=entry, runner=runner, payload=payload)
+
+    unreferenced = [str(a["name"]) for a in declared_assets if str(a["name"]) not in referenced_assets]
     if unreferenced:
         raise ValidationError(
             f"gizlet.toml: [[assets]] {', '.join(unreferenced)} not referenced by any [[packages]] entry."
@@ -311,7 +839,7 @@ def parse_toml_assets(toml_path: Path) -> tuple[str, str, list[dict[str, str]], 
     return app_id, kind, declared_assets, pkg_specs
 
 
-def check_asset_pack(path: Path, app_id: str, decl: dict[str, str]) -> CheckedAssetPack:
+def check_asset_pack(path: Path, app_id: str, decl: dict[str, object]) -> CheckedAssetPack:
     size, digest = sha256_file(path)
     if size < 1 or size > MAX_PACKAGE_BYTES:
         raise ValidationError(f"{path.name}: size {size} bytes is outside the 1..{MAX_PACKAGE_BYTES} byte limit.")
@@ -463,6 +991,7 @@ def check_asset_pack(path: Path, app_id: str, decl: dict[str, str]) -> CheckedAs
 
             prefix = f"{decl['mount']}/" if decl["mount"] else ""
             mounted: dict[str, tuple[str, bool]] = {}
+            regular_paths: set[str] = set()
             internal_occupied: dict[str, tuple[str, bool, str]] = {}
             internal_ancestors: set[str] = set()
             for info in infos:
@@ -485,6 +1014,9 @@ def check_asset_pack(path: Path, app_id: str, decl: dict[str, str]) -> CheckedAs
                 internal_occupied[land] = (mounted_path, is_dir, path.name)
                 add_ancestors(land, internal_ancestors)
                 mounted[land] = (mounted_path, is_dir)
+                if not is_dir:
+                    if info.create_system != 3 or ((info.external_attr >> 16) & S_IFMT) in (0, S_IFREG):
+                        regular_paths.add(mounted_path)
     except ValidationError:
         raise
     except (zipfile.BadZipFile, zlib.error, KeyError, NotImplementedError, OSError, ValueError) as e:
@@ -492,13 +1024,14 @@ def check_asset_pack(path: Path, app_id: str, decl: dict[str, str]) -> CheckedAs
 
     return CheckedAssetPack(
         file=path.name,
-        name=decl["name"],
-        mount=decl["mount"],
+        name=str(decl["name"]),
+        mount=str(decl["mount"]),
         size=size,
         sha256=digest,
         entries=len(infos),
         unpacked=unpacked,
         mounted=mounted,
+        regular_paths=regular_paths,
     )
 
 
@@ -526,7 +1059,10 @@ def read_gzl_summary(path: Path) -> tuple[dict, list[zipfile.ZipInfo], int, int]
 
 
 def check_disjoint_paths(
-    gzl_name: str, gzl_infos: list[zipfile.ZipInfo], packs: list[CheckedAssetPack]
+    gzl_name: str,
+    gzl_infos: list[zipfile.ZipInfo],
+    packs: list[CheckedAssetPack],
+    local_only_assets: list[dict[str, object]] | None = None,
 ) -> None:
     occupied: dict[str, tuple[str, bool, str]] = {}
     occupied_ancestors: set[str] = set()
@@ -557,6 +1093,92 @@ def check_disjoint_paths(
                 occupied[land] = (mounted_path, is_dir, pack.file)
             add_ancestors(land, occupied_ancestors)
 
+    # Non-empty mount paths of download = false slots cannot collide with code package or hosted
+    # asset paths; mount = "" overlays cleanly at root as a read-only lowerdir.
+    for decl in local_only_assets or []:
+        mount = str(decl["mount"])
+        if mount == "":
+            continue
+        aname = str(decl["name"])
+        land = landing_name(mount)
+        hit = occupied.get(land)
+        if hit is not None:
+            raise ValidationError(
+                f"{gzl_name}: local asset slot {aname!r} mount {mount!r} collides with {hit[0]!r} from {hit[2]}."
+            )
+        anc_hit = ancestor_file_collision(land, occupied)
+        if anc_hit is not None:
+            raise ValidationError(
+                f"{gzl_name}: local asset slot {aname!r} mount {mount!r} collides with file {anc_hit[0]!r} from {anc_hit[1]}."
+            )
+        if land in occupied_ancestors:
+            raise ValidationError(
+                f"{gzl_name}: local asset slot {aname!r} mount {mount!r} collides with entries under the same path."
+            )
+        occupied[land] = (mount, decl.get("kind", "dir") == "dir", f"local asset {aname}")
+        add_ancestors(land, occupied_ancestors)
+
+
+def _is_regular_zip_entry(info: zipfile.ZipInfo) -> bool:
+    if info.filename.endswith("/"):
+        return False
+    if info.create_system != 3:
+        return True
+    return ((info.external_attr >> 16) & S_IFMT) in (0, S_IFREG)
+
+
+def check_package_entry(
+    gzl_name: str,
+    kind: str,
+    target: str,
+    pkg_decl: PackageDecl,
+    manifest: dict,
+    gzl_infos: list[zipfile.ZipInfo],
+    packs: list[CheckedAssetPack],
+    pkg_decls: list[dict[str, object]],
+) -> None:
+    if manifest.get("entry") != pkg_decl.entry:
+        raise ValidationError(
+            f"{gzl_name}: manifest.json has entry {manifest.get('entry')!r}, gizlet.toml says {pkg_decl.entry!r}."
+        )
+    if manifest.get("runner") != pkg_decl.runner:
+        raise ValidationError(
+            f"{gzl_name}: manifest.json has runner {manifest.get('runner')!r}, gizlet.toml says {pkg_decl.runner!r}."
+        )
+    if manifest.get("payload") != pkg_decl.payload:
+        raise ValidationError(
+            f"{gzl_name}: manifest.json has payload {manifest.get('payload')!r}, gizlet.toml says {pkg_decl.payload!r}."
+        )
+
+    if kind == "runtime":
+        return
+
+    entry = pkg_decl.entry
+    gzl_by_name = {info.filename: info for info in gzl_infos}
+    if target == WEB_TARGET:
+        if not entry or entry not in gzl_by_name or not _is_regular_zip_entry(gzl_by_name[entry]):
+            raise ValidationError(f"{gzl_name}: has no entry file {entry!r}.")
+        return
+
+    if kind == "app" and pkg_decl.runner:
+        if pkg_decl.payload:
+            return
+        if not entry:
+            raise ValidationError(f'{gzl_name}: has no entry file "".')
+        if entry in gzl_by_name:
+            if not _is_regular_zip_entry(gzl_by_name[entry]):
+                raise ValidationError(f"{gzl_name}: entry {entry!r} is not a regular file.")
+            return
+        asset_regular_paths: set[str] = set()
+        for pack in packs:
+            asset_regular_paths.update(pack.regular_paths)
+        if entry in asset_regular_paths or entry_in_local_asset(entry, pkg_decls):
+            return
+        raise ValidationError(f"{gzl_name}: has no entry file {entry!r}.")
+
+    if not entry or entry not in gzl_by_name or not _is_regular_zip_entry(gzl_by_name[entry]):
+        raise ValidationError(f"{gzl_name}: has no entry file {entry!r}.")
+
 
 def validate_release(packages_dir: Path, toml_path: Path) -> None:
     app_id, kind, declared_assets, pkg_specs = parse_toml_assets(toml_path)
@@ -572,9 +1194,10 @@ def validate_release(packages_dir: Path, toml_path: Path) -> None:
             raise ValidationError(f"Unexpected .gzla asset pack(s) ({names}), but gizlet.toml declares no [[assets]].")
         for gzl in gzl_files:
             manifest, _, _, _ = read_gzl_summary(gzl)
-            if is_exact_int(manifest.get("schema")) and manifest.get("schema") == 4:
+            schema = manifest.get("schema")
+            if is_exact_int(schema) and schema in (4, 5):
                 raise ValidationError(
-                    f"{gzl.name}: manifest.json has schema 4, which requires non-empty [[assets]] in gizlet.toml."
+                    f"{gzl.name}: manifest.json has schema {schema}, which requires non-empty [[assets]] in gizlet.toml."
                 )
             if manifest.get("assets") not in (None, []):
                 raise ValidationError(
@@ -582,7 +1205,11 @@ def validate_release(packages_dir: Path, toml_path: Path) -> None:
                 )
         return
 
-    expected_by_file = {a["file"]: a for a in declared_assets}
+    decl_by_name = {str(a["name"]): a for a in declared_assets}
+    hosted_assets = [a for a in declared_assets if a["download"]]
+    local_only_declared = [a for a in declared_assets if not a["download"]]
+
+    expected_by_file = {str(a["file"]): a for a in hosted_assets}
     actual_by_file = {p.name: p for p in gzla_files}
     missing_files = sorted(expected_by_file.keys() - actual_by_file.keys())
     if missing_files:
@@ -591,18 +1218,31 @@ def validate_release(packages_dir: Path, toml_path: Path) -> None:
         )
     extra_files = sorted(actual_by_file.keys() - expected_by_file.keys())
     if extra_files:
+        local_filenames = {f"{app_id}-assets-{a['name']}.gzla": str(a["name"]) for a in local_only_declared}
+        for extra in extra_files:
+            if extra in local_filenames:
+                raise ValidationError(
+                    f"Unexpected .gzla file {extra} for asset slot {local_filenames[extra]!r}, "
+                    "which has download = false and must not be packaged or uploaded."
+                )
+        if expected_by_file:
+            raise ValidationError(
+                "The release artifact contains unexpected or misnamed .gzla file(s): "
+                + ", ".join(extra_files)
+                + " (expected: "
+                + ", ".join(sorted(expected_by_file.keys()))
+                + ")."
+            )
         raise ValidationError(
-            "The release artifact contains unexpected or misnamed .gzla file(s): "
+            "The release artifact contains unexpected .gzla file(s): "
             + ", ".join(extra_files)
-            + " (expected: "
-            + ", ".join(sorted(expected_by_file.keys()))
-            + ")."
+            + " (all declared [[assets]] slots have download = false)."
         )
 
     checked_by_name: dict[str, CheckedAssetPack] = {}
-    for decl in declared_assets:
-        checked = check_asset_pack(actual_by_file[decl["file"]], app_id, decl)
-        checked_by_name[decl["name"]] = checked
+    for decl in hosted_assets:
+        checked = check_asset_pack(actual_by_file[str(decl["file"])], app_id, decl)
+        checked_by_name[str(decl["name"])] = checked
 
     seen_pairs: dict[tuple[str, str], str] = {}
     for gzl in gzl_files:
@@ -619,15 +1259,20 @@ def validate_release(packages_dir: Path, toml_path: Path) -> None:
             )
         seen_pairs[pair] = gzl.name
 
-        wanted_asset_names = pkg_specs[pair]
+        pkg_decl = pkg_specs[pair]
+        wanted_asset_names = pkg_decl.assets
         if wanted_asset_names:
+            pkg_decls = [decl_by_name[aname] for aname in wanted_asset_names]
+            expected_schema = 5 if any(asset_uses_schema5(d) for d in pkg_decls) else 4
             if manifest.get("id") != app_id:
                 raise ValidationError(
                     f"{gzl.name}: manifest.json has id {manifest.get('id')!r}, gizlet.toml says {app_id!r}."
                 )
-            if not is_exact_int(manifest.get("schema")) or manifest.get("schema") != 4:
+            schema = manifest.get("schema")
+            if not is_exact_int(schema) or schema != expected_schema:
                 raise ValidationError(
-                    f"{gzl.name}: manifest.json has schema {manifest.get('schema')!r}, but packages with [[assets]] must use schema 4."
+                    f"{gzl.name}: manifest.json has schema {schema!r}, "
+                    f"but packages with [[assets]] must use schema {expected_schema}."
                 )
             if manifest.get("kind") != kind or manifest.get("kind") not in ("app", "service"):
                 raise ValidationError(
@@ -638,28 +1283,88 @@ def validate_release(packages_dir: Path, toml_path: Path) -> None:
                 raise ValidationError(
                     f"{gzl.name}: manifest.json assets does not match gizlet.toml ({len(wanted_asset_names)} expected)."
                 )
+            allowed_keys = MANIFEST_ASSET_KEYS_V5 if expected_schema == 5 else MANIFEST_ASSET_KEYS
             packs: list[CheckedAssetPack] = []
-            for idx, aname in enumerate(wanted_asset_names):
-                pack = checked_by_name[aname]
-                packs.append(pack)
+            pkg_local_only: list[dict[str, object]] = []
+            for idx, decl in enumerate(pkg_decls):
+                aname = str(decl["name"])
                 got = got_assets[idx]
                 if not isinstance(got, dict):
                     raise ValidationError(f"{gzl.name}: manifest.json assets[{idx}] must be an object.")
                 for k in got:
-                    if k not in MANIFEST_ASSET_KEYS:
+                    if k not in allowed_keys:
                         raise ValidationError(f"{gzl.name}: manifest.json assets[{idx}] has unexpected field {k!r}.")
                 got_mount = "" if "mount" not in got else got["mount"]
-                if (
-                    got.get("name") != pack.name
-                    or got_mount != pack.mount
-                    or not is_exact_int(got.get("size"))
-                    or got.get("size") != pack.size
-                    or got.get("sha256") != pack.sha256
-                ):
-                    raise ValidationError(
-                        f"{gzl.name}: manifest.json assets[{idx}] does not match {pack.file} "
-                        f"(expected name={pack.name!r}, mount={pack.mount!r}, size={pack.size}, sha256={pack.sha256})."
+                if expected_schema == 4:
+                    pack = checked_by_name[aname]
+                    packs.append(pack)
+                    if (
+                        got.get("name") != pack.name
+                        or got_mount != pack.mount
+                        or not is_exact_int(got.get("size"))
+                        or got.get("size") != pack.size
+                        or got.get("sha256") != pack.sha256
+                    ):
+                        raise ValidationError(
+                            f"{gzl.name}: manifest.json assets[{idx}] does not match {pack.file} "
+                            f"(expected name={pack.name!r}, mount={pack.mount!r}, size={pack.size}, sha256={pack.sha256})."
+                        )
+                else:
+                    exp_download = bool(decl["download"])
+                    exp_required = bool(decl["required"])
+                    exp_kind = str(decl["kind"])
+                    exp_mount = str(decl["mount"])
+                    exp_title = decl["title"]
+                    exp_titles = decl["titles"]
+                    exp_detect = decl["detect"]
+
+                    got_kind = "dir" if "kind" not in got else got["kind"]
+                    got_download = True if "download" not in got else got["download"]
+                    got_required = True if "required" not in got else got["required"]
+
+                    if not exp_download:
+                        pkg_local_only.append(decl)
+                        if "size" in got or "sha256" in got:
+                            raise ValidationError(
+                                f"{gzl.name}: manifest.json assets[{idx}] ({aname}) has download = false "
+                                "and must not include size or sha256."
+                            )
+                        hosted_match = True
+                    else:
+                        pack = checked_by_name[aname]
+                        packs.append(pack)
+                        hosted_match = (
+                            is_exact_int(got.get("size"))
+                            and got.get("size") == pack.size
+                            and got.get("sha256") == pack.sha256
+                        )
+
+                    got_titles = {} if "titles" not in got else got["titles"]
+                    titles_match = isinstance(got_titles, dict) and canonical_json(got_titles) == canonical_json(
+                        exp_titles
                     )
+                    raw_got_detect = [] if "detect" not in got else got["detect"]
+                    detect_match = canonical_json(normalize_detect_rules(raw_got_detect)) == canonical_json(
+                        normalize_detect_rules(exp_detect)
+                    )
+                    if (
+                        got.get("name") != aname
+                        or not isinstance(got_mount, str)
+                        or got_mount != exp_mount
+                        or got_kind != exp_kind
+                        or not isinstance(got_download, bool)
+                        or got_download != exp_download
+                        or not isinstance(got_required, bool)
+                        or got_required != exp_required
+                        or got.get("title") != exp_title
+                        or not titles_match
+                        or not detect_match
+                        or not hosted_match
+                    ):
+                        raise ValidationError(
+                            f"{gzl.name}: manifest.json assets[{idx}] ({got.get('name')!r}) "
+                            f"does not match gizlet.toml slot {aname!r}."
+                        )
 
             total_entries = len(gzl_infos) + sum(p.entries for p in packs)
             if total_entries > MAX_ENTRIES:
@@ -679,16 +1384,19 @@ def validate_release(packages_dir: Path, toml_path: Path) -> None:
                     raise ValidationError(
                         f"{gzl.name}: together with its asset packs unpacks to more than 512 MiB, the web package limit."
                     )
-            check_disjoint_paths(gzl.name, gzl_infos, packs)
+            check_disjoint_paths(gzl.name, gzl_infos, packs, pkg_local_only)
+            check_package_entry(gzl.name, kind, target, pkg_decl, manifest, gzl_infos, packs, pkg_decls)
         else:
-            if is_exact_int(manifest.get("schema")) and manifest.get("schema") == 4:
+            schema = manifest.get("schema")
+            if is_exact_int(schema) and schema in (4, 5):
                 raise ValidationError(
-                    f"{gzl.name}: manifest.json has schema 4, which requires non-empty assets declared in gizlet.toml."
+                    f"{gzl.name}: manifest.json has schema {schema}, which requires non-empty assets declared in gizlet.toml."
                 )
             if manifest.get("assets") not in (None, []):
                 raise ValidationError(
                     f"{gzl.name}: manifest.json lists assets, but gizlet.toml declares none for {target} ({tier})."
                 )
+            check_package_entry(gzl.name, kind, target, pkg_decl, manifest, gzl_infos, [], [])
 
     missing_pkgs = sorted(pkg_specs.keys() - seen_pairs.keys(), key=str)
     if missing_pkgs:
@@ -698,10 +1406,17 @@ def validate_release(packages_dir: Path, toml_path: Path) -> None:
             + "."
         )
 
-    print(
-        f"Validated {len(gzl_files)} .gzl package(s) and {len(checked_by_name)} .gzla shared asset pack(s).",
-        flush=True,
-    )
+    if local_only_declared:
+        print(
+            f"Validated {len(gzl_files)} .gzl package(s), {len(checked_by_name)} .gzla shared asset pack(s), "
+            f"and {len(local_only_declared)} local asset slot(s).",
+            flush=True,
+        )
+    else:
+        print(
+            f"Validated {len(gzl_files)} .gzl package(s) and {len(checked_by_name)} .gzla shared asset pack(s).",
+            flush=True,
+        )
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:

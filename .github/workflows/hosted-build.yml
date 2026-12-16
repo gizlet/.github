@@ -15,7 +15,7 @@ on:
         type: string
         default: gizlet-packages
       reuse-assets:
-        description: Reuse declared [[assets]] (.gzla) packs absent from the artifact from the latest ready release.
+        description: Reuse hosted [[assets]] (download = true) .gzla packs absent from the artifact from the latest ready release.
         type: boolean
         default: false
       site:

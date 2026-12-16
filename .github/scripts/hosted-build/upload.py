@@ -2,13 +2,13 @@
 """Upload a development build of a hosted gizlet from GitHub Actions.
 
 Follows gizlet/gizlet's docs/hosted-publish.md: it inspects gizlet.toml, opens a
-build (Step 1) with store art and optional `.gzla` shared asset pack metadata
-using GitHub Actions OIDC, locally patches the assigned `<version>-dev.<build>`
-(and Schema 4 `assets` when declared) into each `.gzl`'s `manifest.json` and
-`CHECKSUMS` without unpacking large payloads, registers the patched packages
-(Step 2), uploads only missing blobs concurrently in 16 MiB parts using the
-per-build `upload_token` (Step 3), submits the build (Step 4), and waits for the
-Store's read-only checks. Standard library only.
+build (Step 1) with store art and hosted (`download = true`) `.gzla` shared
+asset pack metadata using GitHub Actions OIDC, locally patches the assigned
+`<version>-dev.<build>` (and Schema 4/5 `assets` when declared) into each
+`.gzl`'s `manifest.json` and `CHECKSUMS` without unpacking large payloads,
+registers the patched packages (Step 2), uploads only missing blobs concurrently
+in 16 MiB parts using the per-build `upload_token` (Step 3), submits the build
+(Step 4), and waits for the Store's read-only checks. Standard library only.
 
     upload.py --packages DIR [--project DIR] [--site URL] [--timeout-minutes N] [--reuse-assets]
 
@@ -70,7 +70,11 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 ASSET_PACK_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 ASSET_JSON_ALLOWED_KEYS = frozenset({"schema", "id", "name", "mount"})
 ASSET_JSON_FORBIDDEN_KEYS = frozenset({"version", "target", "tier"})
+ASSET_KINDS = ("dir", "file")
 MANIFEST_ASSET_KEYS = frozenset({"name", "mount", "size", "sha256"})
+MANIFEST_ASSET_KEYS_V5 = frozenset(
+    {"name", "mount", "kind", "download", "required", "title", "titles", "detect", "size", "sha256"}
+)
 CHECKSUM_MANIFEST_LINE = re.compile(r"^([0-9a-fA-F]{64})( [ *])manifest\.json(\r?)$")
 
 sleep = time.sleep
@@ -200,26 +204,138 @@ def _landing_name(name: str) -> str:
     return unicodedata.normalize("NFC", trimmed).lower()
 
 
-def _manifest_assets_match(got: object, expected: list[dict]) -> bool:
+def _canonical_json(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _normalize_detect_rules(raw: object) -> object:
+    if not isinstance(raw, list):
+        return raw
+    out_rules: list[object] = []
+    for rule in raw:
+        if not isinstance(rule, dict):
+            out_rules.append(rule)
+            continue
+        out: dict[str, object] = {}
+        for k, v in rule.items():
+            if k == "root" and v == "":
+                continue
+            if k in ("dirs", "exclude", "sha256", "checks") and isinstance(v, list) and len(v) == 0:
+                continue
+            if k == "checks" and isinstance(v, list):
+                norm_checks: list[object] = []
+                for chk in v:
+                    if not isinstance(chk, dict):
+                        norm_checks.append(chk)
+                        continue
+                    c_out: dict[str, object] = {}
+                    for ck, cv in chk.items():
+                        if ck == "head_bytes" and _is_exact_int(cv) and cv == 4096 and "contains" in chk:
+                            continue
+                        c_out[ck] = cv
+                    norm_checks.append(c_out)
+                out[k] = norm_checks
+                continue
+            out[k] = v
+        out_rules.append(out)
+    return out_rules
+
+
+def _is_schema5_asset(a: dict) -> bool:
+    return (
+        a.get("kind", "dir") != "dir"
+        or a.get("download", True) is False
+        or a.get("required", True) is False
+        or bool(a.get("title"))
+        or bool(a.get("titles"))
+        or bool(a.get("detect"))
+    )
+
+
+def _format_manifest_asset(a: dict, schema: int) -> dict:
+    if schema == 4:
+        return {
+            "name": str(a["name"]),
+            "mount": "" if a.get("mount") is None else str(a["mount"]),
+            "size": int(a["size"]),
+            "sha256": str(a["sha256"]).lower(),
+        }
+    download = a.get("download", True) is not False
+    out: dict[str, object] = {"name": str(a["name"])}
+    if a.get("title"):
+        out["title"] = str(a["title"])
+    if isinstance(a.get("titles"), dict) and a["titles"]:
+        out["titles"] = dict(a["titles"])
+    out["kind"] = str(a.get("kind") or "dir")
+    out["mount"] = "" if a.get("mount") is None else str(a["mount"])
+    out["download"] = download
+    out["required"] = a.get("required", True) is not False
+    if isinstance(a.get("detect"), list) and a["detect"]:
+        out["detect"] = a["detect"]
+    if download:
+        out["size"] = int(a["size"])
+        out["sha256"] = str(a["sha256"]).lower()
+    return out
+
+
+def _manifest_assets_match(got: object, expected: list[dict], schema: int = 4) -> bool:
     if not isinstance(got, list) or len(got) != len(expected):
         return False
+    allowed_keys = MANIFEST_ASSET_KEYS_V5 if schema == 5 else MANIFEST_ASSET_KEYS
     for item, exp in zip(got, expected):
-        if not isinstance(item, dict) or not set(item.keys()).issubset(MANIFEST_ASSET_KEYS):
+        if not isinstance(item, dict) or not set(item.keys()).issubset(allowed_keys):
             return False
         got_mount = "" if "mount" not in item else item["mount"]
+        if schema == 4:
+            if (
+                item.get("name") != exp["name"]
+                or got_mount != exp["mount"]
+                or not _is_exact_int(item.get("size"))
+                or item.get("size") != exp["size"]
+                or item.get("sha256") != exp["sha256"]
+            ):
+                return False
+            continue
+
+        exp_download = exp.get("download", True) is not False
+        got_kind = "dir" if "kind" not in item else item["kind"]
+        got_download = True if "download" not in item else item["download"]
+        got_required = True if "required" not in item else item["required"]
+        if not exp_download and ("size" in item or "sha256" in item):
+            return False
+        got_titles = {} if "titles" not in item else item["titles"]
+        exp_titles = exp.get("titles") or {}
+        if not isinstance(got_titles, dict) or _canonical_json(got_titles) != _canonical_json(exp_titles):
+            return False
+        raw_got_detect = [] if "detect" not in item else item["detect"]
+        exp_detect = exp.get("detect") or []
+        if _canonical_json(_normalize_detect_rules(raw_got_detect)) != _canonical_json(
+            _normalize_detect_rules(exp_detect)
+        ):
+            return False
+        hosted_ok = (not exp_download) or (
+            _is_exact_int(item.get("size"))
+            and item.get("size") == exp["size"]
+            and item.get("sha256") == exp["sha256"]
+        )
         if (
             item.get("name") != exp["name"]
+            or not isinstance(got_mount, str)
             or got_mount != exp["mount"]
-            or not _is_exact_int(item.get("size"))
-            or item.get("size") != exp["size"]
-            or item.get("sha256") != exp["sha256"]
+            or got_kind != exp.get("kind", "dir")
+            or not isinstance(got_download, bool)
+            or got_download != exp_download
+            or not isinstance(got_required, bool)
+            or got_required != (exp.get("required", True) is not False)
+            or item.get("title") != exp.get("title")
+            or not hosted_ok
         ):
             return False
     return True
 
 
 class PatchedZip:
-    """Zero-copy virtual `.gzl` archive with `manifest.json` (`version`, and optional Schema 4 `assets`) and `CHECKSUMS` updated."""
+    """Zero-copy virtual `.gzl` archive with `manifest.json` (`version`, and optional Schema 4/5 `assets`) and `CHECKSUMS` updated."""
 
     def __init__(
         self,
@@ -232,6 +348,7 @@ class PatchedZip:
         segments: list[tuple[str, int, int]],
         tail: bytes,
         assets_patched: bool = False,
+        target_schema: int | None = None,
     ):
         self.path = path
         self.name = name
@@ -240,6 +357,7 @@ class PatchedZip:
         self.manifest = manifest
         self.patched = patched
         self.assets_patched = assets_patched
+        self.target_schema = target_schema
         self._segments = segments
         self._tail = tail
 
@@ -375,32 +493,61 @@ class PatchedZip:
             except (UnicodeDecodeError, ValueError):
                 raise Failure(f"{name}: has a manifest.json that is not a JSON object") from None
 
+            target_schema: int | None = None
             normalized_assets: list[dict] | None = None
             if expected_assets:
-                normalized_assets = [
-                    {
-                        "name": str(a["name"]),
-                        "mount": str(a.get("mount", "")),
-                        "size": int(a["size"]),
-                        "sha256": str(a["sha256"]).lower(),
-                    }
-                    for a in expected_assets
-                ]
+                existing_assets = manifest.get("assets") if isinstance(manifest.get("assets"), list) else None
+                resolved_by_name = {str(a["name"]): a for a in expected_assets}
+                is_partial_hosted_update = (
+                    _is_exact_int(manifest.get("schema"))
+                    and manifest.get("schema") == 5
+                    and existing_assets is not None
+                    and len(existing_assets) > len(expected_assets)
+                    and all(
+                        a.get("download", True) is not False
+                        and any(
+                            isinstance(e, dict)
+                            and e.get("name") == a["name"]
+                            and e.get("download", True) is not False
+                            for e in existing_assets
+                        )
+                        for a in expected_assets
+                    )
+                    and all(
+                        isinstance(e, dict)
+                        and (e.get("name") in resolved_by_name or e.get("download", True) is False)
+                        for e in existing_assets
+                    )
+                )
+                if is_partial_hosted_update:
+                    target_schema = 5
+                    assert existing_assets is not None
+                    normalized_assets = []
+                    for e in existing_assets:
+                        upd = resolved_by_name.get(e["name"])
+                        if upd is None:
+                            normalized_assets.append(e)
+                        else:
+                            normalized_assets.append(_format_manifest_asset({**e, **upd, "download": True}, 5))
+                else:
+                    target_schema = 5 if any(_is_schema5_asset(a) for a in expected_assets) else 4
+                    normalized_assets = [_format_manifest_asset(a, target_schema) for a in expected_assets]
+
                 manifest_kind = manifest.get("kind")
                 if manifest_kind is not None:
                     if manifest_kind not in ("app", "service"):
-                        raise Failure(f"{name}: manifest.json schema 4 forbids kind {manifest_kind!r}")
+                        raise Failure(f"{name}: manifest.json schema {target_schema} forbids kind {manifest_kind!r}")
                     if expected_kind is not None and manifest_kind != expected_kind:
                         raise Failure(f"{name}: manifest.json has kind {manifest_kind!r}, gizlet.toml says {expected_kind!r}")
                 elif expected_kind is not None and expected_kind not in ("app", "service"):
-                    raise Failure(f"{name}: manifest.json schema 4 forbids kind {expected_kind!r}")
+                    raise Failure(f"{name}: manifest.json schema {target_schema} forbids kind {expected_kind!r}")
 
             version_matches = manifest.get("version") == target_version
             assets_need_patch = False
-            if normalized_assets is not None:
-                schema_ok = _is_exact_int(manifest.get("schema")) and manifest.get("schema") == 4
+            if normalized_assets is not None and target_schema is not None:
+                schema_ok = _is_exact_int(manifest.get("schema")) and manifest.get("schema") == target_schema
                 kind_ok = manifest.get("kind") in ("app", "service")
-                assets_ok = _manifest_assets_match(manifest.get("assets"), normalized_assets)
+                assets_ok = _manifest_assets_match(manifest.get("assets"), normalized_assets, target_schema)
                 assets_need_patch = not (schema_ok and kind_ok and assets_ok)
 
             if version_matches and not assets_need_patch:
@@ -410,8 +557,8 @@ class PatchedZip:
                 patched = False
             else:
                 manifest["version"] = target_version
-                if normalized_assets is not None:
-                    manifest["schema"] = 4
+                if normalized_assets is not None and target_schema is not None:
+                    manifest["schema"] = target_schema
                     if manifest.get("kind") is None:
                         manifest["kind"] = expected_kind or "app"
                     manifest["assets"] = normalized_assets
@@ -524,7 +671,18 @@ class PatchedZip:
                     h.update(tail_buf[seg_off : seg_off + seg_len])
             digest = h.hexdigest()
 
-        return cls(path, name, total_size, digest, manifest, patched, segments, tail_buf, assets_patched=assets_need_patch)
+        return cls(
+            path,
+            name,
+            total_size,
+            digest,
+            manifest,
+            patched,
+            segments,
+            tail_buf,
+            assets_patched=assets_need_patch,
+            target_schema=target_schema,
+        )
 
     def read_range(self, offset: int, length: int) -> bytes:
         if offset < 0 or length < 0 or offset + length > self.size:
@@ -866,8 +1024,8 @@ class Build:
             art.append({"path": name, "size": blob.size, "sha256": blob.sha256})
             blobs.setdefault(blob.sha256, blob)
 
-        declared_assets: list[dict[str, str]] = []
-        declared_by_name: dict[str, dict[str, str]] = {}
+        declared_assets: list[dict[str, object]] = []
+        declared_by_name: dict[str, dict[str, object]] = {}
         for item in inspected.get("assets") or []:
             if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"]:
                 raise Failure(f"The Store returned an invalid asset entry: {item!r}.")
@@ -875,15 +1033,42 @@ class Build:
             mount = "" if raw_mount is None else raw_mount
             if not isinstance(mount, str):
                 raise Failure(f"The Store returned an invalid mount for asset {item['name']!r}.")
+            asset_kind = item.get("kind", "dir")
+            if not isinstance(asset_kind, str) or asset_kind not in ASSET_KINDS:
+                raise Failure(f"The Store returned an invalid kind {asset_kind!r} for asset {item['name']!r}.")
+            download = item.get("download", True)
+            if not isinstance(download, bool):
+                raise Failure(f"The Store returned an invalid download flag for asset {item['name']!r}.")
+            required = item.get("required", True)
+            if not isinstance(required, bool):
+                raise Failure(f"The Store returned an invalid required flag for asset {item['name']!r}.")
             if item["name"] in declared_by_name:
                 raise Failure(f"The Store returned duplicate asset entry {item['name']!r}.")
-            entry = {
+            entry: dict[str, object] = {
                 "name": item["name"],
                 "mount": mount,
-                "file": str(item.get("file") or ""),
+                "kind": asset_kind,
+                "download": download,
+                "required": required,
+                "file": str(item.get("file") or "") if download else "",
             }
+            if item.get("title") is not None:
+                if not isinstance(item["title"], str):
+                    raise Failure(f"The Store returned an invalid title for asset {item['name']!r}.")
+                if item["title"]:
+                    entry["title"] = item["title"]
+            if item.get("titles") is not None:
+                if not isinstance(item["titles"], dict):
+                    raise Failure(f"The Store returned invalid titles for asset {item['name']!r}.")
+                if item["titles"]:
+                    entry["titles"] = item["titles"]
+            if item.get("detect") is not None:
+                if not isinstance(item["detect"], list):
+                    raise Failure(f"The Store returned invalid detect rules for asset {item['name']!r}.")
+                if item["detect"]:
+                    entry["detect"] = item["detect"]
             declared_assets.append(entry)
-            declared_by_name[entry["name"]] = entry
+            declared_by_name[item["name"]] = entry
 
         found_assets: dict[str, Path] = {}
         for path in asset_files:
@@ -893,7 +1078,11 @@ class Build:
             aname = meta["name"]
             if aname not in declared_by_name:
                 raise Failure(f"{path.name} is asset pack {aname!r}, which no [[assets]] entry in gizlet.toml describes.")
-            expected_mount = declared_by_name[aname]["mount"]
+            if not declared_by_name[aname]["download"]:
+                raise Failure(
+                    f"{path.name} is for asset slot {aname!r}, which has download = false and must not be uploaded."
+                )
+            expected_mount = str(declared_by_name[aname]["mount"])
             if meta["mount"] != expected_mount:
                 raise Failure(f"{path.name}: asset.json has mount {meta['mount']!r}, gizlet.toml says {expected_mount!r}.")
             if aname in found_assets:
@@ -904,7 +1093,9 @@ class Build:
         local_asset_blobs: dict[str, RawBlob] = {}
         absent_assets: list[str] = []
         for decl in declared_assets:
-            aname = decl["name"]
+            if not decl["download"]:
+                continue
+            aname = str(decl["name"])
             if aname in found_assets:
                 blob = RawBlob(found_assets[aname], found_assets[aname].name)
                 asset_requests.append({"name": aname, "size": blob.size, "sha256": blob.sha256})
@@ -917,7 +1108,7 @@ class Build:
                 absent_assets.append(aname)
         if absent_assets:
             raise Failure(
-                "The artifact has no .gzla asset pack for [[assets]] "
+                "The artifact has no .gzla asset pack for hosted [[assets]] "
                 + ", ".join(absent_assets)
                 + ". Include *.gzla in the artifact, or pass --reuse-assets to reuse the latest ready release's asset packs."
             )
@@ -975,60 +1166,101 @@ class Build:
                 aname = str(item.get("name") or "")
                 raw_mount = item.get("mount", "")
                 mount = "" if raw_mount is None else raw_mount
-                size = item.get("size")
-                sha256 = str(item.get("sha256") or "").lower()
-                if (
-                    not aname
-                    or not isinstance(mount, str)
-                    or not _is_exact_int(size)
-                    or size <= 0
-                    or not SHA256.fullmatch(sha256)
-                ):
+                if not aname or not isinstance(mount, str):
                     raise Failure(f"The Store returned an invalid resolved_assets entry for {aname or item!r}.")
                 if aname not in declared_by_name:
-                    raise Failure(f"The Store returned unexpected asset pack {aname!r} in resolved_assets.")
+                    raise Failure(f"The Store returned unexpected asset slot {aname!r} in resolved_assets.")
                 if aname in resolved_by_name:
-                    raise Failure(f"The Store returned duplicate asset pack {aname!r} in resolved_assets.")
-                if mount != declared_by_name[aname]["mount"]:
+                    raise Failure(f"The Store returned duplicate asset slot {aname!r} in resolved_assets.")
+                decl = declared_by_name[aname]
+                if mount != decl["mount"]:
                     raise Failure(
-                        f"The Store resolved asset pack {aname!r} with mount {mount!r}, expected {declared_by_name[aname]['mount']!r}."
+                        f"The Store resolved asset slot {aname!r} with mount {mount!r}, expected {decl['mount']!r}."
                     )
-                if aname in local_asset_blobs:
-                    local_blob = local_asset_blobs[aname]
-                    if size != local_blob.size or sha256 != local_blob.sha256:
-                        raise Failure(
-                            f"The Store resolved asset pack {aname!r} with unexpected digest/size ({sha256}, {size} B)."
-                        )
-                resolved_by_name[aname] = {
+                slot_kind = item.get("kind", decl["kind"])
+                if not isinstance(slot_kind, str) or slot_kind != decl["kind"]:
+                    raise Failure(
+                        f"The Store resolved asset slot {aname!r} with kind {slot_kind!r}, expected {decl['kind']!r}."
+                    )
+                slot_download = item.get("download", decl["download"])
+                if not isinstance(slot_download, bool) or slot_download != decl["download"]:
+                    raise Failure(
+                        f"The Store resolved asset slot {aname!r} with download={slot_download!r}, expected {decl['download']!r}."
+                    )
+                slot_required = item.get("required", decl["required"])
+                if not isinstance(slot_required, bool) or slot_required != decl["required"]:
+                    raise Failure(
+                        f"The Store resolved asset slot {aname!r} with required={slot_required!r}, expected {decl['required']!r}."
+                    )
+                resolved_entry: dict[str, object] = {
                     "name": aname,
                     "mount": mount,
-                    "file": str(item.get("file") or ""),
-                    "size": size,
-                    "sha256": sha256,
-                    "reused": bool(item.get("reused")),
+                    "kind": slot_kind,
+                    "download": slot_download,
+                    "required": slot_required,
                 }
-            missing_resolved = [a["name"] for a in declared_assets if a["name"] not in resolved_by_name]
-            if missing_resolved:
-                raise Failure(f"The Store did not resolve asset packs: {', '.join(missing_resolved)}.")
-            resolved_assets = [resolved_by_name[a["name"]] for a in declared_assets]
+                if "title" in item:
+                    if item["title"] is not None:
+                        if not isinstance(item["title"], str):
+                            raise Failure(f"The Store returned an invalid title for asset slot {aname!r}.")
+                        if item["title"]:
+                            resolved_entry["title"] = item["title"]
+                elif decl.get("title"):
+                    resolved_entry["title"] = decl["title"]
+                if "titles" in item:
+                    if item["titles"] is not None:
+                        if not isinstance(item["titles"], dict):
+                            raise Failure(f"The Store returned invalid titles for asset slot {aname!r}.")
+                        if item["titles"]:
+                            resolved_entry["titles"] = item["titles"]
+                elif decl.get("titles"):
+                    resolved_entry["titles"] = decl["titles"]
+                if "detect" in item:
+                    if item["detect"] is not None:
+                        if not isinstance(item["detect"], list):
+                            raise Failure(f"The Store returned invalid detect rules for asset slot {aname!r}.")
+                        if item["detect"]:
+                            resolved_entry["detect"] = item["detect"]
+                elif decl.get("detect"):
+                    resolved_entry["detect"] = decl["detect"]
 
-        # Step 2: Patch each .gzl locally (zero-copy) to `version` (and Schema 4 `assets`) and register final SHA-256s.
+                if slot_download:
+                    size = item.get("size")
+                    sha256 = str(item.get("sha256") or "").lower()
+                    if not _is_exact_int(size) or size <= 0 or not SHA256.fullmatch(sha256):
+                        raise Failure(f"The Store returned an invalid resolved_assets entry for {aname!r}.")
+                    if aname in local_asset_blobs:
+                        local_blob = local_asset_blobs[aname]
+                        if size != local_blob.size or sha256 != local_blob.sha256:
+                            raise Failure(
+                                f"The Store resolved asset pack {aname!r} with unexpected digest/size ({sha256}, {size} B)."
+                            )
+                    resolved_entry["file"] = str(item.get("file") or "")
+                    resolved_entry["size"] = size
+                    resolved_entry["sha256"] = sha256
+                    resolved_entry["reused"] = bool(item.get("reused"))
+                else:
+                    if "size" in item or "sha256" in item:
+                        raise Failure(f"The Store returned size/sha256 for unhosted asset slot {aname!r}.")
+
+                resolved_by_name[aname] = resolved_entry
+            missing_resolved = [str(a["name"]) for a in declared_assets if str(a["name"]) not in resolved_by_name]
+            if missing_resolved:
+                raise Failure(f"The Store did not resolve asset slots: {', '.join(missing_resolved)}.")
+            resolved_assets = [resolved_by_name[str(a["name"])] for a in declared_assets]
+
+        stage1_missing_assets = opened.get("missing_assets")
+        if stage1_missing_assets is not None:
+            if not isinstance(stage1_missing_assets, list):
+                raise Failure("The Store returned an invalid missing_assets list.")
+            hosted_local_blobs: dict[str, RawBlob | PatchedZip] = {b.sha256: b for b in local_asset_blobs.values()}
+            self._normalize_missing(stage1_missing_assets, hosted_local_blobs, part_size)
+
+        # Step 2: Patch each .gzl locally (zero-copy) to `version` (and Schema 4/5 `assets`) and register final SHA-256s.
         uploads = []
         for pair in sorted(found.keys()):
             pkg_asset_names = wanted[pair]
-            pkg_expected_assets = (
-                [
-                    {
-                        "name": resolved_by_name[aname]["name"],
-                        "mount": resolved_by_name[aname]["mount"],
-                        "size": resolved_by_name[aname]["size"],
-                        "sha256": resolved_by_name[aname]["sha256"],
-                    }
-                    for aname in pkg_asset_names
-                ]
-                if pkg_asset_names
-                else None
-            )
+            pkg_expected_assets = [resolved_by_name[aname] for aname in pkg_asset_names] if pkg_asset_names else None
             patched = PatchedZip.open(
                 found[pair],
                 version,
@@ -1037,12 +1269,13 @@ class Build:
             )
             if patched.patched:
                 note = (
-                    f"patched -> {version}, schema 4 + {len(pkg_expected_assets)} asset pack{'s' if len(pkg_expected_assets) != 1 else ''}"
+                    f"patched -> {version}, schema {patched.target_schema} + "
+                    f"{len(pkg_expected_assets)} asset slot{'s' if len(pkg_expected_assets) != 1 else ''}"
                     if patched.assets_patched and pkg_expected_assets
                     else f"patched -> {version}"
                 )
             else:
-                note = f"already {version}" + (", schema 4" if pkg_expected_assets else "")
+                note = f"already {version}" + (f", schema {patched.target_schema}" if pkg_expected_assets else "")
             print(f"Prepared {patched.name} ({human_size(patched.size)}, {note})", flush=True)
             uploads.append({"target": pair[0], "tier": pair[1], "size": patched.size, "sha256": patched.sha256})
             blobs.setdefault(patched.sha256, patched)
@@ -1057,7 +1290,9 @@ class Build:
         normalized_missing = self._normalize_missing(missing, blobs, part_size)
         uploaded_shas = {item["sha256"] for item in normalized_missing}
         sent = self.upload_blobs(base, build, upload_token, normalized_missing, blobs, part_size)
-        total_blobs = len(set(blobs.keys()) | {a["sha256"] for a in resolved_assets})
+        hosted_resolved_assets = [a for a in resolved_assets if a["download"]]
+        local_resolved_assets = [a for a in resolved_assets if not a["download"]]
+        total_blobs = len(set(blobs.keys()) | {a["sha256"] for a in hosted_resolved_assets})
 
         def update_transfer_summary() -> None:
             self.summary.add(
@@ -1067,8 +1302,8 @@ class Build:
                 else f"{total_blobs} files ({human_size(sent)})",
             )
             if resolved_assets:
-                up_assets = [a for a in resolved_assets if a["sha256"] in uploaded_shas]
-                re_assets = [a for a in resolved_assets if a["sha256"] not in uploaded_shas]
+                up_assets = [a for a in hosted_resolved_assets if a["sha256"] in uploaded_shas]
+                re_assets = [a for a in hosted_resolved_assets if a["sha256"] not in uploaded_shas]
                 parts_text = []
                 if up_assets:
                     parts_text.append(f"{len(up_assets)} uploaded ({human_size(sum(a['size'] for a in up_assets))})")
@@ -1076,6 +1311,8 @@ class Build:
                     parts_text.append(
                         f"{len(re_assets)} reused ({human_size(sum(a['size'] for a in re_assets))}, 0 B uploaded)"
                     )
+                if local_resolved_assets:
+                    parts_text.append(f"{len(local_resolved_assets)} local (0 B uploaded)")
                 self.summary.add("Assets", ", ".join(parts_text))
 
         update_transfer_summary()
@@ -1096,7 +1333,9 @@ class Build:
             _, submitted = self.store.call("POST", f"{base}/builds/{build}/submit", {}, auth=False, bearer=upload_token)
 
         for asset in resolved_assets:
-            if asset["sha256"] in uploaded_shas:
+            if not asset["download"]:
+                print(f"Asset slot {asset['name']}: local-only (download = false, 0 B uploaded)", flush=True)
+            elif asset["sha256"] in uploaded_shas:
                 print(f"Asset pack {asset['name']}: uploaded ({human_size(asset['size'])})", flush=True)
             elif asset["reused"]:
                 print(
@@ -1247,7 +1486,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument(
         "--reuse-assets",
         action="store_true",
-        help="reuse declared [[assets]] (.gzla) packs missing from --packages from the latest ready release",
+        help="reuse hosted [[assets]] (download = true) .gzla packs missing from --packages from the latest ready release",
     )
     args = p.parse_args(argv)
     if not re.fullmatch(r"https?://[^/\s]+/?", args.site):

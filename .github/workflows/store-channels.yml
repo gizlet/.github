@@ -114,7 +114,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      # Only gizlet.toml from the release commit, to validate [[assets]] and Schema 4 manifests.
+      # Only gizlet.toml from the release commit, to validate [[assets]] and Schema 4/5 manifests.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           ref: ${{ github.sha }}

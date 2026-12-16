@@ -270,6 +270,136 @@ class PatchedZipTests(unittest.TestCase):
             with self.assertRaises(MOD.Failure):
                 MOD.PatchedZip.open(prt, "0.1.0-dev.1", expected_assets=want, expected_kind="app")
 
+    def test_patches_schema5_mixed_slots_noop_version_only_and_partial_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            detect = [{"dirs": ["gtasa", "gtasa_zh"], "files": ["libGTASA.so", "CINFO.BIN"]}]
+            full_resolved = [
+                {
+                    "name": "gamedata",
+                    "title": "GTA: San Andreas Data",
+                    "titles": {"zh-CN": "圣安地列斯游戏数据"},
+                    "kind": "dir",
+                    "mount": "",
+                    "download": False,
+                    "required": True,
+                    "detect": detect,
+                },
+                {
+                    "name": "zh-patch",
+                    "title": "Simplified Chinese UI Pack",
+                    "titles": {"zh-CN": "简体中文界面扩展包"},
+                    "kind": "dir",
+                    "mount": "patches/zh",
+                    "download": True,
+                    "required": False,
+                    "size": 4096,
+                    "sha256": "a" * 64,
+                    "file": "io.gizlet.hosted-ci-demo-assets-zh-patch.gzla",
+                    "reused": False,
+                },
+            ]
+            p = make_gzl(Path(tmp) / "pkg.gzl", version="0.1.0", schema=2, with_data_descriptor=True)
+            patched = MOD.PatchedZip.open(p, "0.1.0-dev.1", expected_assets=full_resolved, expected_kind="app")
+            self.assertTrue(patched.patched)
+            self.assertTrue(patched.assets_patched)
+            self.assertEqual(patched.target_schema, 5)
+
+            s5_path = Path(tmp) / "s5.gzl"
+            raw = patched.read_range(0, patched.size)
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), patched.sha256)
+            s5_path.write_bytes(raw)
+
+            expected_manifest_assets = [
+                {
+                    "name": "gamedata",
+                    "title": "GTA: San Andreas Data",
+                    "titles": {"zh-CN": "圣安地列斯游戏数据"},
+                    "kind": "dir",
+                    "mount": "",
+                    "download": False,
+                    "required": True,
+                    "detect": detect,
+                },
+                {
+                    "name": "zh-patch",
+                    "title": "Simplified Chinese UI Pack",
+                    "titles": {"zh-CN": "简体中文界面扩展包"},
+                    "kind": "dir",
+                    "mount": "patches/zh",
+                    "download": True,
+                    "required": False,
+                    "size": 4096,
+                    "sha256": "a" * 64,
+                },
+            ]
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                self.assertIsNone(z.testzip())
+                m = json.loads(z.read("manifest.json"))
+                self.assertEqual(m["schema"], 5)
+                self.assertEqual(m["kind"], "app")
+                self.assertEqual(m["version"], "0.1.0-dev.1")
+                self.assertEqual(m["assets"], expected_manifest_assets)
+                self.assertNotIn("size", m["assets"][0])
+                self.assertNotIn("sha256", m["assets"][0])
+                self.assertNotIn("file", m["assets"][1])
+                self.assertNotIn("reused", m["assets"][1])
+                self.assertEqual(z.getinfo("bin/game").external_attr >> 16, 0o100755)
+                expected_cs = hashlib.sha256(z.read("manifest.json")).hexdigest()
+                self.assertIn(f"{expected_cs}  manifest.json", z.read("CHECKSUMS").decode("utf-8"))
+
+            # Identical call is a zero-copy no-op.
+            noop = MOD.PatchedZip.open(s5_path, "0.1.0-dev.1", expected_assets=full_resolved, expected_kind="app")
+            self.assertFalse(noop.patched)
+            self.assertFalse(noop.assets_patched)
+            self.assertEqual(noop.read_range(0, noop.size), raw)
+
+            # Version-only patch preserves Schema 5 + non-hosted slot untouched.
+            ver_only = MOD.PatchedZip.open(s5_path, "0.1.0-dev.2")
+            self.assertTrue(ver_only.patched)
+            self.assertEqual(ver_only.manifest["schema"], 5)
+            self.assertEqual(ver_only.manifest["version"], "0.1.0-dev.2")
+            self.assertEqual(ver_only.manifest["assets"], expected_manifest_assets)
+            v2_path = Path(tmp) / "s5_v2.gzl"
+            v2_path.write_bytes(ver_only.read_range(0, ver_only.size))
+
+            # Partial hosted-only update updates hosted digest while preserving download=false slot & Schema 5 metadata.
+            partial = MOD.PatchedZip.open(
+                v2_path,
+                "0.1.0-dev.3",
+                expected_assets=[{"name": "zh-patch", "mount": "patches/zh", "size": 8192, "sha256": "b" * 64}],
+                expected_kind="app",
+            )
+            self.assertTrue(partial.patched)
+            self.assertEqual(partial.manifest["schema"], 5)
+            self.assertEqual(partial.manifest["assets"][0], expected_manifest_assets[0])
+            self.assertEqual(partial.manifest["assets"][1]["size"], 8192)
+            self.assertEqual(partial.manifest["assets"][1]["sha256"], "b" * 64)
+            self.assertEqual(partial.manifest["assets"][1]["title"], "Simplified Chinese UI Pack")
+            self.assertEqual(partial.manifest["assets"][1]["required"], False)
+
+    def test_patches_schema5_unhosted_file_rom_slot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = make_gzl(Path(tmp) / "rom.gzl", version="0.1.0", schema=3)
+            rom_slot = [
+                {
+                    "name": "rom",
+                    "title": "GBA ROM",
+                    "titles": {"zh-CN": "GBA 游戏 ROM"},
+                    "kind": "file",
+                    "mount": "rom/castlevania.gba",
+                    "download": False,
+                    "required": True,
+                    "detect": [{"extensions": [".gba"], "checks": [{"offset": 160, "equals": "CASTLEVANIA2"}]}],
+                }
+            ]
+            patched = MOD.PatchedZip.open(p, "0.1.0-dev.1", expected_assets=rom_slot, expected_kind="app")
+            self.assertTrue(patched.patched)
+            self.assertEqual(patched.target_schema, 5)
+            self.assertEqual(patched.manifest["schema"], 5)
+            self.assertEqual(patched.manifest["assets"], rom_slot)
+            self.assertNotIn("size", patched.manifest["assets"][0])
+            self.assertNotIn("sha256", patched.manifest["assets"][0])
+
 
 class FourStepUploadTests(unittest.TestCase):
     def setUp(self):
@@ -524,14 +654,40 @@ class SplitAssetUploadTests(unittest.TestCase):
                             outer.stage1_blobs[a["sha256"]] = a["size"]
                         resolved = []
                         missing_assets = []
-                        decl_by_name = {a["name"]: a for a in outer.inspect_response.get("assets") or []}
-                        for item in body.get("assets") or []:
-                            decl = decl_by_name[item["name"]]
+                        req_by_name = {item["name"]: item for item in body.get("assets") or []}
+                        for decl in outer.inspect_response.get("assets") or []:
+                            aname = decl["name"]
+                            is_download = decl.get("download", True) is not False
+                            base_fields = {
+                                "name": aname,
+                                "mount": decl["mount"],
+                            }
+                            if "kind" in decl:
+                                base_fields["kind"] = decl["kind"]
+                            if "download" in decl:
+                                base_fields["download"] = decl["download"]
+                            if "required" in decl:
+                                base_fields["required"] = decl["required"]
+                            if decl.get("title"):
+                                base_fields["title"] = decl["title"]
+                            if decl.get("titles"):
+                                base_fields["titles"] = decl["titles"]
+                            if decl.get("detect"):
+                                base_fields["detect"] = decl["detect"]
+                            if not is_download:
+                                if aname in req_by_name:
+                                    self.send_json(
+                                        422,
+                                        {"error": {"code": "extra_asset", "message": f"{aname} has download = false"}},
+                                    )
+                                    return
+                                resolved.append(base_fields)
+                                continue
+                            item = req_by_name[aname]
                             if item.get("reuse"):
-                                prev = outer.reusable_assets[item["name"]]
+                                prev = outer.reusable_assets[aname]
                                 resolved.append({
-                                    "name": decl["name"],
-                                    "mount": decl["mount"],
+                                    **base_fields,
                                     "file": decl["file"],
                                     "size": prev["size"],
                                     "sha256": prev["sha256"],
@@ -540,8 +696,7 @@ class SplitAssetUploadTests(unittest.TestCase):
                             else:
                                 outer.stage1_blobs[item["sha256"]] = item["size"]
                                 resolved.append({
-                                    "name": decl["name"],
-                                    "mount": decl["mount"],
+                                    **base_fields,
                                     "file": decl["file"],
                                     "size": item["size"],
                                     "sha256": item["sha256"],
@@ -868,6 +1023,272 @@ class SplitAssetUploadTests(unittest.TestCase):
 
             ok = make_gzla(t / "ok.gzla", app_id="io.gizlet.x", name="pack_1.0-a", mount=None)
             self.assertEqual(MOD.read_asset_pack_meta(ok), {"id": "io.gizlet.x", "name": "pack_1.0-a", "mount": ""})
+
+    def test_schema5_unhosted_only_rom_shell_skips_gzla_upload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, pkgs = Path(tmp) / "repo", Path(tmp) / "pkgs"
+            pkgs.mkdir()
+            (root / "store").mkdir(parents=True)
+            (root / "store" / "icon.png").write_bytes(b"0123456789abcdef")
+            (root / "gizlet.toml").write_text(
+                'id = "io.gizlet.hosted-ci-demo"\nname = "AoS"\nversion = "0.2.4"\nkind = "app"\n'
+                'icon = "store/icon.png"\nhosted = "gizlet.io/alice/demo"\n\n'
+                '[[assets]]\nname = "rom"\ntitle = "GBA ROM"\ntitles = { zh-CN = "GBA 游戏 ROM" }\n'
+                'mount = "rom/aos.gba"\nkind = "file"\ndownload = false\nrequired = true\n\n'
+                '[[assets.detect]]\nextensions = [".gba"]\nchecks = [{ offset = 160, equals = "CASTLEVANIA2" }]\n\n'
+                '[[packages]]\ntarget = "aarch64-unknown-linux-gnu"\ntier = "lite"\n'
+                'runner = "github.com/gizlet/runtime-rag"\nentry = "rom/aos.gba"\nassets = ["rom"]\n',
+                encoding="utf-8",
+            )
+            detect = [{"extensions": [".gba"], "checks": [{"offset": 160, "equals": "CASTLEVANIA2"}]}]
+            self.inspect_response = {
+                "id": "io.gizlet.hosted-ci-demo",
+                "kind": "app",
+                "hosted": "gizlet.io/alice/demo",
+                "files": ["store/icon.png"],
+                "assets": [
+                    {
+                        "name": "rom",
+                        "mount": "rom/aos.gba",
+                        "kind": "file",
+                        "download": False,
+                        "required": True,
+                        "title": "GBA ROM",
+                        "titles": {"zh-CN": "GBA 游戏 ROM"},
+                        "detect": detect,
+                    }
+                ],
+                "packages": [{"target": "aarch64-unknown-linux-gnu", "tier": "lite", "assets": ["rom"], "schema": 5}],
+            }
+            make_gzl(pkgs / "rom.gzl", version="0.2.4", schema=3)
+
+            # Works with zero .gzla files (and also with --reuse-assets).
+            rc, _, summary = self._run_upload(root, pkgs, extra_args=["--reuse-assets"])
+            self.assertEqual(rc, 0)
+            self.assertNotIn("assets", self.stage1_bodies[0])
+            pkg_sha = self.registered[0]["sha256"]
+            pkg_raw = b"".join(
+                data for (sha, _), data in sorted(self.parts.items(), key=lambda kv: kv[0][1]) if sha == pkg_sha
+            )
+            with zipfile.ZipFile(io.BytesIO(pkg_raw)) as z:
+                m = json.loads(z.read("manifest.json"))
+                self.assertEqual(m["schema"], 5)
+                self.assertEqual(m["version"], "0.2.4-dev.15")
+                self.assertEqual(
+                    m["assets"],
+                    [
+                        {
+                            "name": "rom",
+                            "title": "GBA ROM",
+                            "titles": {"zh-CN": "GBA 游戏 ROM"},
+                            "kind": "file",
+                            "mount": "rom/aos.gba",
+                            "download": False,
+                            "required": True,
+                            "detect": detect,
+                        }
+                    ],
+                )
+            self.assertIn("| Assets | 1 local (0 B uploaded) |", summary)
+
+    def test_schema5_mixed_unhosted_plus_optional_hosted_dlc_upload_and_reuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, pkgs = Path(tmp) / "repo", Path(tmp) / "pkgs"
+            pkgs.mkdir()
+            (root / "store").mkdir(parents=True)
+            (root / "store" / "icon.png").write_bytes(b"0123456789abcdef")
+            (root / "gizlet.toml").write_text(
+                'id = "io.gizlet.hosted-ci-demo"\nname = "GTA SA"\nversion = "0.2.4"\nkind = "app"\n'
+                'icon = "store/icon.png"\nhosted = "gizlet.io/alice/demo"\n\n'
+                '[[assets]]\nname = "gamedata"\ntitle = "Game Data"\ntitles = { zh-CN = "游戏数据" }\n'
+                'mount = ""\nkind = "dir"\ndownload = false\nrequired = true\n\n'
+                '[[assets.detect]]\ndirs = ["gtasa", "gtasa_zh"]\nfiles = ["libGTASA.so", "CINFO.BIN"]\n\n'
+                '[[assets]]\nname = "zh-patch"\ntitle = "ZH Pack"\ntitles = { zh-CN = "中文扩展包" }\n'
+                'mount = "patches/zh"\nkind = "dir"\ndownload = true\nrequired = false\n\n'
+                '[[packages]]\ntarget = "aarch64-unknown-linux-gnu"\ntier = "lite"\n'
+                'runner = "github.com/gizlet/runtime-pm"\nentry = "port.sh"\n'
+                'assets = ["gamedata", "zh-patch"]\n',
+                encoding="utf-8",
+            )
+            detect = [{"dirs": ["gtasa", "gtasa_zh"], "files": ["libGTASA.so", "CINFO.BIN"]}]
+            self.inspect_response = {
+                "id": "io.gizlet.hosted-ci-demo",
+                "kind": "app",
+                "hosted": "gizlet.io/alice/demo",
+                "files": ["store/icon.png"],
+                "assets": [
+                    {
+                        "name": "gamedata",
+                        "mount": "",
+                        "kind": "dir",
+                        "download": False,
+                        "required": True,
+                        "title": "Game Data",
+                        "titles": {"zh-CN": "游戏数据"},
+                        "detect": detect,
+                    },
+                    {
+                        "name": "zh-patch",
+                        "mount": "patches/zh",
+                        "kind": "dir",
+                        "download": True,
+                        "required": False,
+                        "title": "ZH Pack",
+                        "titles": {"zh-CN": "中文扩展包"},
+                        "file": "io.gizlet.hosted-ci-demo-assets-zh-patch.gzla",
+                    },
+                ],
+                "packages": [
+                    {
+                        "target": "aarch64-unknown-linux-gnu",
+                        "tier": "lite",
+                        "assets": ["gamedata", "zh-patch"],
+                        "schema": 5,
+                    }
+                ],
+            }
+            make_gzl(pkgs / "gtasa.gzl", version="0.2.4", schema=3)
+
+            # 1) Missing hosted zh-patch without --reuse-assets fails and names only zh-patch (not gamedata).
+            rc, _, summary = self._run_upload(root, pkgs)
+            self.assertEqual(rc, 1)
+            self.assertEqual(self.stage1_bodies, [])
+            self.assertIn("zh-patch", summary)
+            self.assertNotIn("gamedata", summary)
+
+            # 2) Stray .gzla for unhosted gamedata fails before calling Stage 1.
+            stray_gzla = make_gzla(pkgs / "io.gizlet.hosted-ci-demo-assets-gamedata.gzla", name="gamedata", mount="")
+            zh_gzla = make_gzla(pkgs / "io.gizlet.hosted-ci-demo-assets-zh-patch.gzla", name="zh-patch", mount="patches/zh")
+            rc, _, summary = self._run_upload(root, pkgs)
+            self.assertEqual(rc, 1)
+            self.assertEqual(self.stage1_bodies, [])
+            self.assertIn("download = false", summary)
+            stray_gzla.unlink()
+
+            # 3) Local zh-patch.gzla uploads ONLY zh-patch in Stage 1 and stamps Schema 5 manifest with both slots.
+            zh_bytes = zh_gzla.read_bytes()
+            zh_sha = hashlib.sha256(zh_bytes).hexdigest()
+            rc, _, summary = self._run_upload(root, pkgs)
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                self.stage1_bodies[0]["assets"],
+                [{"name": "zh-patch", "size": len(zh_bytes), "sha256": zh_sha}],
+            )
+            uploaded_zh = b"".join(
+                data for (sha, _), data in sorted(self.parts.items(), key=lambda kv: kv[0][1]) if sha == zh_sha
+            )
+            self.assertEqual(uploaded_zh, zh_bytes)
+            pkg_sha = self.registered[0]["sha256"]
+            pkg_raw = b"".join(
+                data for (sha, _), data in sorted(self.parts.items(), key=lambda kv: kv[0][1]) if sha == pkg_sha
+            )
+            with zipfile.ZipFile(io.BytesIO(pkg_raw)) as z:
+                m = json.loads(z.read("manifest.json"))
+                self.assertEqual(m["schema"], 5)
+                self.assertEqual(len(m["assets"]), 2)
+                self.assertEqual(m["assets"][0]["name"], "gamedata")
+                self.assertEqual(m["assets"][0]["download"], False)
+                self.assertNotIn("size", m["assets"][0])
+                self.assertNotIn("sha256", m["assets"][0])
+                self.assertEqual(m["assets"][0]["detect"], detect)
+                self.assertEqual(m["assets"][1]["name"], "zh-patch")
+                self.assertEqual(m["assets"][1]["download"], True)
+                self.assertEqual(m["assets"][1]["required"], False)
+                self.assertEqual(m["assets"][1]["size"], len(zh_bytes))
+                self.assertEqual(m["assets"][1]["sha256"], zh_sha)
+            self.assertIn("1 uploaded (", summary)
+            self.assertIn("1 local (0 B uploaded)", summary)
+
+            # 4) --reuse-assets with mixed slots sends reuse=True ONLY for hosted zh-patch and stamps Schema 5.
+            zh_gzla.unlink()
+            self.stage1_bodies.clear()
+            self.parts.clear()
+            self.registered.clear()
+            reused_sha = "e" * 64
+            self.reusable_assets["zh-patch"] = {"size": 32768, "sha256": reused_sha}
+            rc, _, summary = self._run_upload(root, pkgs, extra_args=["--reuse-assets"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(self.stage1_bodies[0]["assets"], [{"name": "zh-patch", "reuse": True}])
+            self.assertFalse(any(sha == reused_sha for sha, _ in self.parts))
+            pkg_sha = self.registered[0]["sha256"]
+            pkg_raw = b"".join(
+                data for (sha, _), data in sorted(self.parts.items(), key=lambda kv: kv[0][1]) if sha == pkg_sha
+            )
+            with zipfile.ZipFile(io.BytesIO(pkg_raw)) as z:
+                m = json.loads(z.read("manifest.json"))
+                self.assertEqual(m["schema"], 5)
+                self.assertEqual(m["assets"][0]["download"], False)
+                self.assertEqual(m["assets"][1]["size"], 32768)
+                self.assertEqual(m["assets"][1]["sha256"], reused_sha)
+            self.assertIn("1 reused (32.0 KiB, 0 B uploaded), 1 local (0 B uploaded)", summary)
+
+    def test_schema4_and_schema5_minimal_selection_across_packages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, pkgs = Path(tmp) / "repo", Path(tmp) / "pkgs"
+            pkgs.mkdir()
+            (root / "store").mkdir(parents=True)
+            (root / "store" / "icon.png").write_bytes(b"0123456789abcdef")
+            (root / "gizlet.toml").write_text(
+                'id = "io.gizlet.hosted-ci-demo"\nname = "Mixed"\nversion = "0.2.4"\nkind = "app"\n'
+                'icon = "store/icon.png"\nhosted = "gizlet.io/alice/demo"\n\n'
+                '[[assets]]\nname = "base"\nmount = "assets/base"\n\n'
+                '[[assets]]\nname = "hd"\nmount = "assets/hd"\nrequired = false\n\n'
+                '[[packages]]\ntarget = "aarch64-unknown-linux-gnu"\ntier = "lite"\nentry = "bin/game"\n'
+                'assets = ["base"]\n\n'
+                '[[packages]]\ntarget = "aarch64-unknown-linux-gnu"\ntier = "full"\nentry = "bin/game"\n'
+                'assets = ["base", "hd"]\n',
+                encoding="utf-8",
+            )
+            self.inspect_response = {
+                "id": "io.gizlet.hosted-ci-demo",
+                "kind": "app",
+                "hosted": "gizlet.io/alice/demo",
+                "files": ["store/icon.png"],
+                "assets": [
+                    {
+                        "name": "base",
+                        "mount": "assets/base",
+                        "kind": "dir",
+                        "download": True,
+                        "required": True,
+                        "file": "io.gizlet.hosted-ci-demo-assets-base.gzla",
+                    },
+                    {
+                        "name": "hd",
+                        "mount": "assets/hd",
+                        "kind": "dir",
+                        "download": True,
+                        "required": False,
+                        "file": "io.gizlet.hosted-ci-demo-assets-hd.gzla",
+                    },
+                ],
+                "packages": [
+                    {"target": "aarch64-unknown-linux-gnu", "tier": "lite", "assets": ["base"], "schema": 4},
+                    {"target": "aarch64-unknown-linux-gnu", "tier": "full", "assets": ["base", "hd"], "schema": 5},
+                ],
+            }
+            make_gzla(pkgs / "io.gizlet.hosted-ci-demo-assets-base.gzla", name="base", mount="assets/base")
+            make_gzla(pkgs / "io.gizlet.hosted-ci-demo-assets-hd.gzla", name="hd", mount="assets/hd")
+            make_gzl(pkgs / "lite.gzl", version="0.2.4", tier="lite", schema=2)
+            make_gzl(pkgs / "full.gzl", version="0.2.4", tier="full", schema=2)
+
+            rc, _, _ = self._run_upload(root, pkgs)
+            self.assertEqual(rc, 0)
+            by_tier = {p["tier"]: p for p in self.registered}
+            lite_raw = b"".join(
+                data for (sha, _), data in sorted(self.parts.items(), key=lambda kv: kv[0][1]) if sha == by_tier["lite"]["sha256"]
+            )
+            full_raw = b"".join(
+                data for (sha, _), data in sorted(self.parts.items(), key=lambda kv: kv[0][1]) if sha == by_tier["full"]["sha256"]
+            )
+            with zipfile.ZipFile(io.BytesIO(lite_raw)) as z:
+                m_lite = json.loads(z.read("manifest.json"))
+                self.assertEqual(m_lite["schema"], 4)
+                self.assertEqual(set(m_lite["assets"][0].keys()), {"name", "mount", "size", "sha256"})
+            with zipfile.ZipFile(io.BytesIO(full_raw)) as z:
+                m_full = json.loads(z.read("manifest.json"))
+                self.assertEqual(m_full["schema"], 5)
+                self.assertEqual(m_full["assets"][1]["required"], False)
 
 
 if __name__ == "__main__":
