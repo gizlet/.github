@@ -72,6 +72,7 @@ jobs:
         run: |
           node --test .github/scripts/pr-command/test.mjs .github/scripts/codex-review/test.mjs .github/scripts/version/test.mjs
           python3 -m unittest discover -s .github/scripts/hosted-build -p 'test_*.py'
+          python3 -m unittest discover -s .github/scripts/store-release -p 'test_*.py'
 
   finish:
     needs: [start, test]

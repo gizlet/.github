@@ -236,8 +236,10 @@ below `0.2.1` in semver, so devices do not offer it as an update.
 
 Choose **Release to Gizlet Store (channels)** under **Actions → New
 workflow**. Replace the package step with the repository's test and build
-commands. Upload the packages as a same-run artifact with the `.gzl` files at
-its root. The default artifact name is `gizlet-packages`. The
+commands. Upload the packages as a same-run artifact with the `.gzl` files (and
+any versionless `<id>-assets-<name>.gzla` shared asset packs declared by
+`[[assets]]` in `gizlet.toml`) at its root. The default artifact name is
+`gizlet-packages`. The
 [package format](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md)
 defines the release asset names and the package contents.
 
@@ -270,7 +272,7 @@ and `jq`:
 | Job | Does |
 | --- | --- |
 | `verify` | Resolves the version, tag and channel with the version action. On `main` it requires the run's commit to still be `main`'s head, so an older run cannot replace a newer development release; on a tag it requires the commit to be in `main`'s history. Other refs release nothing. |
-| `release` | On `main`, first deletes development drafts left by cancelled runs. A published Release only has its files checked (a rerun). Otherwise it creates a draft (a development one with `--prerelease --target <commit>`), uploads every file and publishes it; GitHub then creates the development tag on that commit. An existing tag must point to the same commit. |
+| `release` | Validates `[[assets]]`, any `.gzla` shared asset packs (`asset.json`, `CHECKSUMS`), and Schema 4 `.gzl` manifests against `gizlet.toml`. On `main`, first deletes development drafts left by cancelled runs. A published Release only has its files checked (a rerun). Otherwise it creates a draft (a development one with `--prerelease --target <commit>`), uploads every `.gzl` and `.gzla` file once and publishes it; GitHub then creates the development tag on that commit. An existing tag must point to the same commit. |
 | `publish` | Submits the tag to `POST https://gizlet.io/api/v1/publish` with GitHub Actions OIDC and waits for the Store checks to reach `ready`. |
 | `prune` | After a development release from `main` is `ready`, deletes every other `v*-dev.*` Release with `gh release delete TAG --cleanup-tag --yes`. |
 
@@ -311,19 +313,23 @@ hosted = "gizlet.io/idy/rocket-snail"
 `hosted-build.yml` runs one job on GitHub-hosted `ubuntu-24.04` with
 `contents: read` and `id-token: write`. It fails unless the run is a push to
 the default branch and the commit is still its head, then sends
-`gizlet.toml` to `POST /api/v1/hosted/inspect`, hashes the store art files,
-opens a build with GitHub Actions OIDC (audience `https://gizlet.io/api`) to
-obtain build `#N` and a per-build `upload_token`, stamps `<version>-dev.N` into
-each `.gzl`'s `manifest.json` and `CHECKSUMS` locally (zero-copy over unchanged
-ZIP entries), registers the final package digests, uploads only missing blobs
-concurrently in 16 MiB parts, submits the build, and waits for the Store's
-read-only checks. The step summary shows the build's tag (`v<version>-dev.<build>`),
-its share link and any error. Only development builds come from Actions:
-switching the stable pointer stays in the publish console or `gizlet-publish.py`.
+`gizlet.toml` to `POST /api/v1/hosted/inspect`, hashes the store art files and
+any local `.gzla` shared asset packs, opens a build with GitHub Actions OIDC
+(audience `https://gizlet.io/api`) to obtain build `#N`, resolved asset hashes,
+and a per-build `upload_token`, stamps `<version>-dev.N` (and Schema 4
+`manifest.assets` when declared) into each `.gzl`'s `manifest.json` and
+`CHECKSUMS` locally (zero-copy over unchanged ZIP entries), registers the final
+package digests, uploads only missing blobs concurrently in 16 MiB parts
+(skipping unchanged `.gzla` blobs already stored in R2), submits the build, and
+waits for the Store's read-only checks. The step summary shows the build's tag
+(`v<version>-dev.<build>`), uploaded vs. reused asset packs, its share link and
+any error. Only development builds come from Actions: switching the stable
+pointer stays in the publish console or `gizlet-publish.py`.
 
 | Input | Default | Purpose |
 | --- | --- | --- |
-| `artifact` | `gizlet-packages` | Same-run artifact with the `.gzl` files at its root, one per `[[packages]]` entry |
+| `artifact` | `gizlet-packages` | Same-run artifact with the `.gzl` (and any `.gzla`) files at its root |
+| `reuse-assets` | `false` | Reuse declared `[[assets]]` (`.gzla`) packs absent from the artifact from the latest ready release (`0 B` uploaded) |
 | `site` | `https://gizlet.io` | Site to upload to |
 | `timeout-minutes` | `10` | Minutes to wait for the checks after submitting |
 
@@ -336,6 +342,7 @@ into each `.gzl` before uploading, so the version action is not needed.
 ```bash
 node --test .github/scripts/pr-command/test.mjs .github/scripts/codex-review/test.mjs .github/scripts/version/test.mjs
 python3 -m unittest discover -s .github/scripts/hosted-build -p 'test_*.py'
+python3 -m unittest discover -s .github/scripts/store-release -p 'test_*.py'
 ```
 
 After merging a change to `main`, move the tag:
