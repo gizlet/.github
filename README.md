@@ -274,7 +274,7 @@ and `jq`:
 | Job | Does |
 | --- | --- |
 | `verify` | Resolves the version, tag and channel with the version action. On `main` it requires the run's commit to still be `main`'s head, so an older run cannot replace a newer development release; on a tag it requires the commit to be in `main`'s history. Other refs release nothing. |
-| `release` | Validates `[[assets]]`, any `.gzla` shared asset packs (`asset.json`, `CHECKSUMS`), and Schema 4 `.gzl` manifests against `gizlet.toml`. On `main`, first deletes development drafts left by cancelled runs. A published Release only has its files checked (a rerun). Otherwise it creates a draft (a development one with `--prerelease --target <commit>`), uploads every `.gzl` and `.gzla` file once and publishes it; GitHub then creates the development tag on that commit. An existing tag must point to the same commit. |
+| `release` | Validates `[[assets]]`, any hosted `.gzla` shared asset packs (`asset.json`, `CHECKSUMS`), and Schema 4/5 `.gzl` manifests (including `download = false` local slots) against `gizlet.toml`. On `main`, first deletes development drafts left by cancelled runs. A published Release only has its files checked (a rerun). Otherwise it creates a draft (a development one with `--prerelease --target <commit>`), uploads every `.gzl` and `.gzla` file once and publishes it; GitHub then creates the development tag on that commit. An existing tag must point to the same commit. |
 | `publish` | Submits the tag to `POST https://gizlet.io/api/v1/publish` with GitHub Actions OIDC and waits for the Store checks to reach `ready`. |
 | `prune` | After a development release from `main` is `ready`, deletes every other `v*-dev.*` Release with `gh release delete TAG --cleanup-tag --yes`. |
 
@@ -318,8 +318,8 @@ the default branch and the commit is still its head, then sends
 `gizlet.toml` to `POST /api/v1/hosted/inspect`, hashes the store art files and
 any local `.gzla` shared asset packs, opens a build with GitHub Actions OIDC
 (audience `https://gizlet.io/api`) to obtain build `#N`, resolved asset hashes,
-and a per-build `upload_token`, stamps `<version>-dev.N` (and Schema 4
-`manifest.assets` when declared) into each `.gzl`'s `manifest.json` and
+and a per-build `upload_token`, stamps `<version>-dev.N` (and Schema 4/5
+`manifest.assets` when declared, preserving `download = false` local slots) into each `.gzl`'s `manifest.json` and
 `CHECKSUMS` locally (zero-copy over unchanged ZIP entries), registers the final
 package digests, uploads only missing blobs concurrently in 16 MiB parts
 (skipping unchanged `.gzla` blobs already stored in R2), submits the build, and
@@ -331,7 +331,7 @@ pointer stays in the publish console or `gizlet-publish.py`.
 | Input | Default | Purpose |
 | --- | --- | --- |
 | `artifact` | `gizlet-packages` | Same-run artifact with the `.gzl` (and any `.gzla`) files at its root |
-| `reuse-assets` | `false` | Reuse declared `[[assets]]` (`.gzla`) packs absent from the artifact from the latest ready release (`0 B` uploaded) |
+| `reuse-assets` | `false` | Reuse hosted `[[assets]]` (`download = true`) `.gzla` packs absent from the artifact from the latest ready release (`0 B` uploaded) |
 | `site` | `https://gizlet.io` | Site to upload to |
 | `timeout-minutes` | `10` | Minutes to wait for the checks after submitting |
 
