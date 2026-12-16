@@ -362,20 +362,56 @@ class PatchedZipTests(unittest.TestCase):
             v2_path = Path(tmp) / "s5_v2.gzl"
             v2_path.write_bytes(ver_only.read_range(0, ver_only.size))
 
-            # Partial hosted-only update updates hosted digest while preserving download=false slot & Schema 5 metadata.
-            partial = MOD.PatchedZip.open(
+            # Authoritative replacement (default): removing a download=false slot while reusing a prior Schema 5 .gzl
+            # drops the deleted local slot and auto-downgrades cleanly to schema 4 when only Schema 4 hosted slots remain.
+            removed_local = MOD.PatchedZip.open(
                 v2_path,
                 "0.1.0-dev.3",
                 expected_assets=[{"name": "zh-patch", "mount": "patches/zh", "size": 8192, "sha256": "b" * 64}],
                 expected_kind="app",
             )
+            self.assertTrue(removed_local.patched)
+            self.assertEqual(removed_local.target_schema, 4)
+            self.assertEqual(removed_local.manifest["schema"], 4)
+            self.assertEqual(
+                removed_local.manifest["assets"],
+                [{"name": "zh-patch", "mount": "patches/zh", "size": 8192, "sha256": "b" * 64}],
+            )
+
+            # Explicit opt-in merge_hosted_only: updates only hosted digest while preserving download=false slot & Schema 5 metadata.
+            partial = MOD.PatchedZip.open(
+                v2_path,
+                "0.1.0-dev.4",
+                expected_assets=[{"name": "zh-patch", "mount": "patches/zh", "size": 8192, "sha256": "b" * 64}],
+                expected_kind="app",
+                merge_hosted_only=True,
+            )
             self.assertTrue(partial.patched)
+            self.assertEqual(partial.target_schema, 5)
             self.assertEqual(partial.manifest["schema"], 5)
             self.assertEqual(partial.manifest["assets"][0], expected_manifest_assets[0])
             self.assertEqual(partial.manifest["assets"][1]["size"], 8192)
             self.assertEqual(partial.manifest["assets"][1]["sha256"], "b" * 64)
             self.assertEqual(partial.manifest["assets"][1]["title"], "Simplified Chinese UI Pack")
             self.assertEqual(partial.manifest["assets"][1]["required"], False)
+
+            # merge_hosted_only rejects unknown or non-hosted slot names.
+            with self.assertRaises(MOD.Failure):
+                MOD.PatchedZip.open(
+                    v2_path,
+                    "0.1.0-dev.5",
+                    expected_assets=[{"name": "missing", "mount": "x", "size": 1, "sha256": "c" * 64}],
+                    expected_kind="app",
+                    merge_hosted_only=True,
+                )
+            with self.assertRaises(MOD.Failure):
+                MOD.PatchedZip.open(
+                    v2_path,
+                    "0.1.0-dev.5",
+                    expected_assets=[{"name": "gamedata", "mount": "", "download": False}],
+                    expected_kind="app",
+                    merge_hosted_only=True,
+                )
 
     def test_patches_schema5_unhosted_file_rom_slot(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1289,6 +1325,63 @@ class SplitAssetUploadTests(unittest.TestCase):
                 m_full = json.loads(z.read("manifest.json"))
                 self.assertEqual(m_full["schema"], 5)
                 self.assertEqual(m_full["assets"][1]["required"], False)
+
+    def test_upload_auto_downgrades_schema5_gzl_to_schema4_when_local_slot_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, pkgs = Path(tmp) / "repo", Path(tmp) / "pkgs"
+            pkgs.mkdir()
+            self._write_project(root, mount="assets")
+            self.inspect_response = {
+                "id": "io.gizlet.hosted-ci-demo",
+                "kind": "app",
+                "hosted": "gizlet.io/alice/demo",
+                "files": ["store/icon.png"],
+                "assets": [
+                    {
+                        "name": "common",
+                        "mount": "assets",
+                        "kind": "dir",
+                        "download": True,
+                        "required": True,
+                        "file": "io.gizlet.hosted-ci-demo-assets-common.gzla",
+                    }
+                ],
+                "packages": [{"target": "aarch64-unknown-linux-gnu", "tier": "lite", "assets": ["common"], "schema": 4}],
+            }
+            gzla = make_gzla(pkgs / "io.gizlet.hosted-ci-demo-assets-common.gzla", name="common", mount="assets")
+            gzla_bytes = gzla.read_bytes()
+            gzla_sha = hashlib.sha256(gzla_bytes).hexdigest()
+            # Pre-built .gzl still carries an older Schema 5 manifest with a now-deleted download=false slot.
+            make_gzl(
+                pkgs / "linux.gzl",
+                version="0.2.4",
+                schema=5,
+                assets=[
+                    {"name": "old-local", "kind": "dir", "mount": "", "download": False, "required": True},
+                    {
+                        "name": "common",
+                        "kind": "dir",
+                        "mount": "assets",
+                        "download": True,
+                        "required": True,
+                        "size": len(gzla_bytes),
+                        "sha256": gzla_sha,
+                    },
+                ],
+            )
+            rc, _, _ = self._run_upload(root, pkgs)
+            self.assertEqual(rc, 0)
+            pkg_sha = self.registered[0]["sha256"]
+            pkg_raw = b"".join(
+                data for (sha, _), data in sorted(self.parts.items(), key=lambda kv: kv[0][1]) if sha == pkg_sha
+            )
+            with zipfile.ZipFile(io.BytesIO(pkg_raw)) as z:
+                m = json.loads(z.read("manifest.json"))
+                self.assertEqual(m["schema"], 4)
+                self.assertEqual(
+                    m["assets"],
+                    [{"name": "common", "mount": "assets", "size": len(gzla_bytes), "sha256": gzla_sha}],
+                )
 
 
 if __name__ == "__main__":

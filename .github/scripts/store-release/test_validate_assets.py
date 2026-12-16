@@ -912,8 +912,10 @@ class ValidateAssetsTests(unittest.TestCase):
                 )
 
             bad_cases = [
-                # kind="file" requires non-empty mount
-                ('[[assets]]\nname = "a"\nkind = "file"\nmount = ""', '["a"]', "non-empty"),
+                # kind="file" requires non-empty mount and download = false
+                ('[[assets]]\nname = "a"\nkind = "file"\ndownload = false\nmount = ""', '["a"]', "non-empty"),
+                ('[[assets]]\nname = "a"\nkind = "file"\nmount = "rom/a.gba"', '["a"]', "requires download = false"),
+                ('[[assets]]\nname = "a"\nkind = "file"\nmount = "rom/a.gba"\ndownload = true', '["a"]', "requires download = false"),
                 # overlapping local mounts: root + sub
                 (
                     '[[assets]]\nname = "a"\nmount = ""\ndownload = false\n'
@@ -946,22 +948,22 @@ class ValidateAssetsTests(unittest.TestCase):
                 ('[[assets]]\nname = "a"\n[[assets.detect]]\nfiles = ["a.bin"]\nsteam_app_id = 0', '["a"]', "positive integer"),
                 ('[[assets]]\nname = "a"\n[[assets.detect]]\nfiles = ["a.bin"]\nregex = ".*"', '["a"]', "not a gizlet.toml field"),
                 # file mode errors
-                (f'[[assets]]\nname = "a"\nkind = "file"\nmount = "rom/a.gba"\n[[assets.detect]]\nsha256 = ["{"a" * 64}"]', '["a"]', "extensions"),
-                ('[[assets]]\nname = "a"\nkind = "file"\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".GBA"]', '["a"]', "lowercase dot-prefixed"),
-                ('[[assets]]\nname = "a"\nkind = "file"\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = ["gba"]', '["a"]', "lowercase dot-prefixed"),
-                ('[[assets]]\nname = "a"\nkind = "file"\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nfiles = ["a.gba"]', '["a"]', 'kind = "dir"'),
-                (f'[[assets]]\nname = "a"\nkind = "file"\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nsha256 = ["{"A" * 64}"]', '["a"]', "64 lowercase hex"),
+                (f'[[assets]]\nname = "a"\nkind = "file"\ndownload = false\nmount = "rom/a.gba"\n[[assets.detect]]\nsha256 = ["{"a" * 64}"]', '["a"]', "extensions"),
+                ('[[assets]]\nname = "a"\nkind = "file"\ndownload = false\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".GBA"]', '["a"]', "lowercase dot-prefixed"),
+                ('[[assets]]\nname = "a"\nkind = "file"\ndownload = false\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = ["gba"]', '["a"]', "lowercase dot-prefixed"),
+                ('[[assets]]\nname = "a"\nkind = "file"\ndownload = false\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nfiles = ["a.gba"]', '["a"]', 'kind = "dir"'),
+                (f'[[assets]]\nname = "a"\nkind = "file"\ndownload = false\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nsha256 = ["{"A" * 64}"]', '["a"]', "64 lowercase hex"),
                 # check primitive errors
                 ('[[assets]]\nname = "a"\n[[assets.detect]]\nfiles = ["a.bin"]\nchecks = [{ file = "other.bin", min_bytes = 1 }]', '["a"]', "files list"),
-                ('[[assets]]\nname = "a"\nkind = "file"\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nchecks = [{ file = "a.gba", min_bytes = 1 }]', '["a"]', 'kind = "dir"'),
-                ('[[assets]]\nname = "a"\nkind = "file"\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nchecks = [{ min_bytes = 200, max_bytes = 100 }]', '["a"]', "must not exceed"),
-                ('[[assets]]\nname = "a"\nkind = "file"\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nchecks = [{ offset = 1048577, equals = "AB" }]', '["a"]', "1048576"),
-                ('[[assets]]\nname = "a"\nkind = "file"\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nchecks = [{ offset = 0 }]', '["a"]', "together"),
-                (f'[[assets]]\nname = "a"\nkind = "file"\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nchecks = [{{ offset = 0, equals = "{"a" * 65}" }}]', '["a"]', "64 UTF-8 bytes"),
-                ('[[assets]]\nname = "a"\nkind = "file"\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nchecks = [{ head_bytes = 4096 }]', '["a"]', "requires contains"),
-                ('[[assets]]\nname = "a"\nkind = "file"\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nchecks = [{ contains = "ID", head_bytes = 65537 }]', '["a"]', "65536"),
-                ('[[assets]]\nname = "a"\nkind = "file"\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nchecks = [{}]', '["a"]', "at least one condition"),
-                ('[[assets]]\nname = "a"\nkind = "file"\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nchecks = [{ min_bytes = 1, unknown = true }]', '["a"]', "not a gizlet.toml field"),
+                ('[[assets]]\nname = "a"\nkind = "file"\ndownload = false\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nchecks = [{ file = "a.gba", min_bytes = 1 }]', '["a"]', 'kind = "dir"'),
+                ('[[assets]]\nname = "a"\nkind = "file"\ndownload = false\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nchecks = [{ min_bytes = 200, max_bytes = 100 }]', '["a"]', "must not exceed"),
+                ('[[assets]]\nname = "a"\nkind = "file"\ndownload = false\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nchecks = [{ offset = 1048577, equals = "AB" }]', '["a"]', "1048576"),
+                ('[[assets]]\nname = "a"\nkind = "file"\ndownload = false\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nchecks = [{ offset = 0 }]', '["a"]', "together"),
+                (f'[[assets]]\nname = "a"\nkind = "file"\ndownload = false\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nchecks = [{{ offset = 0, equals = "{"a" * 65}" }}]', '["a"]', "64 UTF-8 bytes"),
+                ('[[assets]]\nname = "a"\nkind = "file"\ndownload = false\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nchecks = [{ head_bytes = 4096 }]', '["a"]', "requires contains"),
+                ('[[assets]]\nname = "a"\nkind = "file"\ndownload = false\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nchecks = [{ contains = "ID", head_bytes = 65537 }]', '["a"]', "65536"),
+                ('[[assets]]\nname = "a"\nkind = "file"\ndownload = false\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nchecks = [{}]', '["a"]', "at least one condition"),
+                ('[[assets]]\nname = "a"\nkind = "file"\ndownload = false\nmount = "rom/a.gba"\n[[assets.detect]]\nextensions = [".gba"]\nchecks = [{ min_bytes = 1, unknown = true }]', '["a"]', "not a gizlet.toml field"),
             ]
             for idx, (assets_toml, pkg_assets, needle) in enumerate(bad_cases):
                 toml.write_text(wrap(assets_toml, pkg_assets), encoding="utf-8")

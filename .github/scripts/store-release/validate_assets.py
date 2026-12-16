@@ -720,6 +720,11 @@ def parse_toml_assets(
                 )
             if asset_kind == "file" and mount == "":
                 raise ValidationError(f'gizlet.toml: {field}.mount must be a non-empty relative path when kind = "file".')
+            if asset_kind == "file" and download:
+                raise ValidationError(
+                    f'gizlet.toml: {field}: kind = "file" requires download = false '
+                    '(hosted .gzla packs are directory archives; use kind = "dir" for hosted files).'
+                )
 
             title: str | None = None
             if "title" in item:

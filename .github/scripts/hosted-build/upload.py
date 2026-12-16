@@ -369,6 +369,7 @@ class PatchedZip:
         *,
         expected_assets: list[dict] | None = None,
         expected_kind: str | None = None,
+        merge_hosted_only: bool = False,
     ) -> PatchedZip:
         name = path.name
         with path.open("rb") as f:
@@ -496,35 +497,27 @@ class PatchedZip:
             target_schema: int | None = None
             normalized_assets: list[dict] | None = None
             if expected_assets:
-                existing_assets = manifest.get("assets") if isinstance(manifest.get("assets"), list) else None
-                resolved_by_name = {str(a["name"]): a for a in expected_assets}
-                is_partial_hosted_update = (
-                    _is_exact_int(manifest.get("schema"))
-                    and manifest.get("schema") == 5
-                    and existing_assets is not None
-                    and len(existing_assets) > len(expected_assets)
-                    and all(
-                        a.get("download", True) is not False
-                        and any(
+                if merge_hosted_only:
+                    existing_assets = manifest.get("assets") if isinstance(manifest.get("assets"), list) else None
+                    if not (_is_exact_int(manifest.get("schema")) and manifest.get("schema") == 5 and existing_assets is not None):
+                        raise Failure(f"{name}: merge_hosted_only requires an existing schema 5 manifest with assets")
+                    resolved_by_name = {str(a["name"]): a for a in expected_assets}
+                    for a in expected_assets:
+                        if a.get("download", True) is False:
+                            raise Failure(f"{name}: merge_hosted_only cannot include non-hosted asset {a['name']!r}")
+                        if not any(
                             isinstance(e, dict)
                             and e.get("name") == a["name"]
                             and e.get("download", True) is not False
                             for e in existing_assets
-                        )
-                        for a in expected_assets
-                    )
-                    and all(
-                        isinstance(e, dict)
-                        and (e.get("name") in resolved_by_name or e.get("download", True) is False)
-                        for e in existing_assets
-                    )
-                )
-                if is_partial_hosted_update:
+                        ):
+                            raise Failure(
+                                f"{name}: merge_hosted_only asset {a['name']!r} does not match an existing hosted slot"
+                            )
                     target_schema = 5
-                    assert existing_assets is not None
                     normalized_assets = []
                     for e in existing_assets:
-                        upd = resolved_by_name.get(e["name"])
+                        upd = resolved_by_name.get(e["name"]) if isinstance(e, dict) else None
                         if upd is None:
                             normalized_assets.append(e)
                         else:
@@ -1039,6 +1032,11 @@ class Build:
             download = item.get("download", True)
             if not isinstance(download, bool):
                 raise Failure(f"The Store returned an invalid download flag for asset {item['name']!r}.")
+            if asset_kind == "file" and download:
+                raise Failure(
+                    f'The Store returned kind = "file" with download = true for asset {item["name"]!r}; '
+                    'kind = "file" requires download = false.'
+                )
             required = item.get("required", True)
             if not isinstance(required, bool):
                 raise Failure(f"The Store returned an invalid required flag for asset {item['name']!r}.")
