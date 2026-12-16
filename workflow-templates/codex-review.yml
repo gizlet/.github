@@ -3,7 +3,7 @@ name: Codex review
 # Reviews the pull-request diff with Codex and reports the `Codex Code Review`
 # check. It runs for a comment with a `/codex-review` line, posted by gizlet-bot
 # when the pull request is opened or updated, or by a writer to review again.
-# Runs on GitHub-hosted runners and never executes pull-request code.
+# Runs on gizlet self-hosted runners and never executes pull-request code.
 # See https://github.com/gizlet/.github.
 
 on:
@@ -46,5 +46,3 @@ jobs:
       head_sha: ${{ inputs.head_sha }}
       # Describe what this repository builds and which risks matter most.
       review-instructions: ''
-    secrets:
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
