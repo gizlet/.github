@@ -21,7 +21,7 @@
 Gizlet OS separates hardware, shared runtimes, and userland software so system updates never break apps and shared engines are never duplicated across packages:
 
 - **`rootfs`** — Read-only Linux base system, multi-board U-Boot probing, drivers, and `systemd` ([`gizlet/os`](https://github.com/gizlet/os)).
-- **`runtime`** — Shared read-only SquashFS runtimes: **System Runtime 1** (`glibc`, Mesa Panfrost/PanVK, SDL2, raylib 6.0 & 6.2, GStreamer, Gizlet Sans) updated over the air with rollback, plus modular `kind = "runtime"` layers (`runtime-pm`, `runtime-frt`, `runtime-retroarch`, `runtime-ppsspp`, or custom language layers like `runtime-java`).
+- **`runtime`** — Shared read-only SquashFS runtimes: **System Runtime 1** (`glibc`, Mesa Panfrost/PanVK, SDL2, raylib 6.0 & 6.2, GStreamer, Gizlet Sans) updated over the air with rollback, plus modular `kind = "runtime"` layers (`runtime-pm`, `runtime-frt`, `runtime-retroarch`, `runtime-ppsspp`, `runtime-flycast`, or custom language layers like `runtime-java`).
 - **`game / app` & `service`** — Installable `.gzl` packages for foreground games/apps (with per-profile saves, optional background audio, and built-in local AI gateway) and `systemd`-managed background services with full-screen gamepad settings.
 
 ## Core Platform & Tools
@@ -34,7 +34,7 @@ Gizlet OS separates hardware, shared runtimes, and userland software so system u
 | [Gizlet Skills](https://github.com/gizlet/skill) ([中文](https://github.com/gizlet/skill/blob/main/README.zh-CN.md)) | Agent skills for scaffolding, building, optimizing, flashing cards, and publishing games and apps with an AI coding agent. |
 | [rayui](https://github.com/gizlet/rayui) & [device-input](https://github.com/gizlet/device-input) | Gamepad-first UI toolkit for Rust + raylib and unified input mapping across handhelds, desktop, and web. |
 | [flutter_gizlet](https://github.com/gizlet/flutter_gizlet) & [flutter-pi](https://github.com/gizlet/flutter-pi) | Build and run Flutter apps directly on DRM/KMS with GStreamer hardware video and gamepad focus navigation. |
-| Shared Runtimes | Schema 3 `kind = "runtime"` SquashFS layers: [runtime-pm](https://github.com/gizlet/runtime-pm), [runtime-frt](https://github.com/gizlet/runtime-frt), [runtime-retroarch](https://github.com/gizlet/runtime-retroarch), [runtime-ppsspp](https://github.com/gizlet/runtime-ppsspp). |
+| Shared Runtimes | Schema 3 `kind = "runtime"` SquashFS layers: [runtime-pm](https://github.com/gizlet/runtime-pm), [runtime-frt](https://github.com/gizlet/runtime-frt), [runtime-retroarch](https://github.com/gizlet/runtime-retroarch), [runtime-ppsspp](https://github.com/gizlet/runtime-ppsspp), [runtime-flycast](https://github.com/gizlet/runtime-flycast). |
 
 ## Featured Games, Apps & Services
 
