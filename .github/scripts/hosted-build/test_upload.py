@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.server
 import importlib.util
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import zipfile
 import zlib
 
@@ -1382,6 +1384,57 @@ class SplitAssetUploadTests(unittest.TestCase):
                     m["assets"],
                     [{"name": "common", "mount": "assets", "size": len(gzla_bytes), "sha256": gzla_sha}],
                 )
+
+
+class WaitStatusTests(unittest.TestCase):
+    def _run_wait(self, responses: list[dict]):
+        seq = list(responses)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                body = seq.pop(0) if len(seq) > 1 else seq[0]
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            args = MOD.argparse.Namespace(
+                project=".",
+                packages=".",
+                site=f"http://127.0.0.1:{port}",
+                timeout_minutes=1,
+                reuse_assets=False,
+            )
+            builder = MOD.Build(args)
+            url = f"http://127.0.0.1:{port}/status"
+            buf = io.StringIO()
+            with mock.patch.object(MOD, "sleep", lambda _: None), contextlib.redirect_stdout(buf):
+                builder.wait("v0.1.0", url, "https://gizlet.io/alice/demo")
+            return builder.summary, buf.getvalue()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_wait_accepts_scanning_status(self):
+        summary, out = self._run_wait([{"status": "scanning"}, {"status": "ready", "visibility": "published"}])
+        self.assertIn("Store status: scanning", out)
+        self.assertNotIn("Unknown Store status", out)
+        self.assertEqual(dict(summary.rows)["Status"], "ready")
+
+    def test_wait_fails_on_quarantined_status(self):
+        with self.assertRaises(MOD.Failure) as ctx:
+            self._run_wait([{"status": "quarantined", "error": "awaiting security review"}])
+        self.assertIn("awaiting security review", str(ctx.exception))
 
 
 if __name__ == "__main__":

@@ -52,7 +52,7 @@ UPLOAD_WORKERS = 3
 RETRY_DELAYS = (2, 4, 8, 16)
 RETRY_STATUSES = frozenset({500, 502, 503, 504})
 BLOB_RETRY_STATUSES = RETRY_STATUSES | {408, 425, 429}
-WAITING = frozenset({"pending", "uploading", "mirroring", "checking"})
+WAITING = frozenset({"pending", "uploading", "mirroring", "checking", "scanning"})
 
 EOCD_SIG = 0x06054B50
 CENTRAL_SIG = 0x02014B50
@@ -1459,8 +1459,8 @@ class Build:
                     self.summary.notes.append(f"- Warning: {warning}")
                 print(f"{tag} is ready.", flush=True)
                 return
-            if status == "failed":
-                self.summary.add("Status", "failed")
+            if status in ("failed", "quarantined"):
+                self.summary.add("Status", str(status))
                 raise Failure(f"The Store's checks failed for {tag}: {release.get('error') or 'no reason given'}")
             if status and status != last:
                 print(f"Store status: {status}", flush=True)
