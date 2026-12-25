@@ -209,11 +209,11 @@ jobs:
                   printf 'Gizlet Store: [%s](%s)\n' "$RELEASE_TAG" "$share_url" >> "$GITHUB_STEP_SUMMARY"
                   exit 0
                   ;;
-                failed)
+                failed|quarantined)
                   jq -r '.error // "Store checks failed"' <<< "$response" >&2
                   exit 1
                   ;;
-                pending|mirroring|checking) printf 'Store status: %s\n' "$status" ;;
+                pending|mirroring|checking|scanning) printf 'Store status: %s\n' "$status" ;;
                 *) printf 'Unexpected Store status: %s\n' "$status" >&2; exit 1 ;;
               esac
             fi
