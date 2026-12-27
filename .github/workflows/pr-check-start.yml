@@ -22,7 +22,7 @@ on:
         default: ubuntu-latest
         type: string
       allow-forks:
-        description: Also accept pull requests from forks. Keep false for jobs that execute pull-request code.
+        description: Also accept pull requests from forks. For jobs that execute pull-request code, keep false unless the caller fails closed to ephemeral GitHub-hosted runners using outputs.is_fork.
         required: false
         default: false
         type: boolean
@@ -47,6 +47,9 @@ on:
         value: ${{ jobs.start.outputs.head_sha }}
       base_ref:
         value: ${{ jobs.start.outputs.base_ref }}
+      is_fork:
+        description: "'true' when the pull request head comes from a fork."
+        value: ${{ jobs.start.outputs.is_fork }}
       args:
         description: Text after the command on the same line.
         value: ${{ jobs.start.outputs.args }}
@@ -68,6 +71,7 @@ jobs:
       number: ${{ steps.start.outputs.number }}
       head_sha: ${{ steps.start.outputs.head_sha }}
       base_ref: ${{ steps.start.outputs.base_ref }}
+      is_fork: ${{ steps.start.outputs.is_fork }}
       args: ${{ steps.start.outputs.args }}
       check_run_id: ${{ steps.start.outputs.check_run_id }}
       comment_id: ${{ steps.start.outputs.comment_id }}
