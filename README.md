@@ -189,8 +189,12 @@ CI that executes pull-request code runs in a workflow with three jobs:
 1. `start` calls `pr-check-start.yml` for a new PR comment whose body contains
    the command, or for a writer's `workflow_dispatch` with
    `pull_request_number` (and optionally `head_sha`). It authorizes the
-   request, refuses fork PRs unless `allow-forks` is true, then creates the
-   named check on the PR head.
+   request, refuses fork PRs unless `allow-forks` is true, creates the named
+   check on the PR head, and outputs `is_fork` (`'true'` or `'false'`).
+   Callers that enable `allow-forks` on self-hosted jobs should fail closed
+   to an ephemeral GitHub-hosted runner whenever
+   `needs.start.outputs.run == 'true' && needs.start.outputs.is_fork != 'false'`
+   (and fetch `refs/pull/<number>/head`, verifying `HEAD == head_sha`).
 2. The caller's own job checks out `needs.start.outputs.head_sha` with a
    read-only token and no secrets, and builds or tests it. It runs when
    `start` accepted a request, or for pushes and branch dispatches, where

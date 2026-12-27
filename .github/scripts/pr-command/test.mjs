@@ -82,7 +82,7 @@ test('resolves an authorized comment command', async () => {
   const result = await resolvePullRequestCommand({ github: fakeGithub(), context: commentContext('/test now'), core, command: '/test' });
   assert.equal(result.requested, true);
   assert.deepEqual(core.outputs, {
-    requested: 'true', number: '7', head_sha: SHA, base_ref: 'main', comment_id: '99', args: 'now', requester: 'alice',
+    requested: 'true', number: '7', head_sha: SHA, base_ref: 'main', is_fork: 'false', comment_id: '99', args: 'now', requester: 'alice',
   });
 });
 
@@ -107,9 +107,12 @@ test('refuses unauthorized, bot, fork, and closed requests', async () => {
 });
 
 test('accepts forks only when allowed', async () => {
+  const core = fakeCore();
   const github = fakeGithub({ pr: pull({ fork: true }) });
-  const result = await resolvePullRequestCommand({ github, context: commentContext('/codex-review'), core: fakeCore(), command: '/codex-review', allowForks: true });
+  const result = await resolvePullRequestCommand({ github, context: commentContext('/codex-review'), core, command: '/codex-review', allowForks: true });
   assert.equal(result.requested, true);
+  assert.equal(result.is_fork, 'true');
+  assert.equal(core.outputs.is_fork, 'true');
 });
 
 test('resolves dispatches from writers only', async () => {

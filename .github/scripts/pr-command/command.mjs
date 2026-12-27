@@ -146,7 +146,8 @@ export async function resolvePullRequestCommand({
   if (expected && pr.head.sha !== expected) {
     return quiet(`Pull request #${number} moved from ${expected} to ${pr.head.sha}; the newer head has its own request.`);
   }
-  if (!allowForks && !isSameRepository(pr, owner, repo)) {
+  const isFork = !isSameRepository(pr, owner, repo);
+  if (!allowForks && isFork) {
     return skip(`Pull request #${number} comes from a fork; ${command} runs only for branches in ${owner}/${repo}.`);
   }
 
@@ -155,6 +156,7 @@ export async function resolvePullRequestCommand({
     number: String(pr.number),
     head_sha: pr.head.sha,
     base_ref: pr.base.ref,
+    is_fork: isFork ? 'true' : 'false',
     comment_id: commentId,
     args,
     requester: actor,
