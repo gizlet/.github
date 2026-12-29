@@ -2,7 +2,7 @@
 
 **Open pocket Linux for handhelds.** Gizlet turns budget RK3326 handhelds (R36S, R36MAX2, G80C, R36S V20) into pocket Linux computers with a 60 FPS gamepad-first Launcher, desktop Launchers for macOS & Windows, an in-browser player, and an open, zero-tax app Store.
 
-[Visit gizlet.io](https://gizlet.io/) · [Browse Store](https://gizlet.io/explore) · [Install Gizlet OS](https://gizlet.io/install) · [Create a Gizlet](https://gizlet.io/create) · [Blog](https://gizlet.io/blog) · [质子 OS 中文介绍](https://github.com/gizlet/os/blob/main/README.zh-CN.md)
+[Visit gizlet.io](https://gizlet.io/) · [Browse Store](https://gizlet.io/explore) · [Install Gizlet OS](https://gizlet.io/install) · [Create a Gizlet](https://gizlet.io/create) · [Blog](https://gizlet.io/blog) · [Contributing](https://github.com/gizlet/.github/blob/main/CONTRIBUTING.md) ([中文](https://github.com/gizlet/.github/blob/main/CONTRIBUTING.zh-CN.md)) · [质子 OS 中文介绍](https://github.com/gizlet/os/blob/main/README.zh-CN.md)
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/gizlet/os/main/docs/screenshots/launcher-home.png" width="48%" alt="Gizlet OS Launcher home screen">&nbsp;
@@ -59,3 +59,7 @@ Every game, app, service, or shared runtime is described by one [`gizlet.toml`](
 - **Games & apps:** build natively with **Rust + raylib / `rayui`**, **Flutter (`flutter_gizlet`)**, or **C/C++ + SDL2**, or run on top of a shared `kind = "runtime"` SquashFS layer.
 - **Services & runtimes:** package background daemons with `kind = "service"` (plus a gamepad `settings` screen), or publish reusable language/engine SquashFS layers with `kind = "runtime"`. See the [Gizlet OS developer guide](https://github.com/gizlet/os#build-for-gizlet-os) for concrete examples.
 - **Publish anywhere:** upload straight from your computer with a Gizlet account at [gizlet.io/create](https://gizlet.io/create) (no GitHub account required), or publish from GitHub Releases with our [shared release workflow](https://github.com/gizlet/.github#releasing-to-gizlet-store).
+
+## Contributing
+
+Pull requests and issues are welcome across all Gizlet open-source repositories. Because our projects run builds and reviews on local/self-hosted runners, external PRs may stay pending and are not merged directly — we screen them with our internal AI workflow, fix any issues, re-open useful contributions as internal PRs through our CI and code review pipeline with `Co-authored-by` credit, and close PRs that contain nothing useful. See our [Contributing Guide](https://github.com/gizlet/.github/blob/main/CONTRIBUTING.md) ([简体中文](https://github.com/gizlet/.github/blob/main/CONTRIBUTING.zh-CN.md)).
