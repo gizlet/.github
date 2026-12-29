@@ -6,6 +6,8 @@ slash-command gating for CI that runs pull-request code).
 
 | Path | Role |
 | --- | --- |
+| `CONTRIBUTING.md`, `CONTRIBUTING.zh-CN.md` | Organization-wide default contribution policy (external PRs & Issues are screened with AI, may stay pending, and useful changes are fixed and re-submitted as internal PRs with `Co-authored-by` attribution; non-useful PRs are closed directly). |
+| `profile/README.md` | Public organization profile shown on `github.com/gizlet`. |
 | `workflow-templates/` | Callers offered under **Actions → New workflow** ("By gizlet"), with the Gizlet icon (`gizlet.svg`, a copy of `design/icon/mark.svg` in gizlet/gizlet). |
 | `.github/workflows/codex-review.yml` | Reusable Codex code reviewer, requested with `/codex-review`. |
 | `.github/workflows/pr-triage.yml` | Reusable PR triage: when a PR is opened or updated, gizlet-bot comments `/ci` and `/codex-review`, which starts CI and review. |
